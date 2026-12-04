@@ -69,6 +69,9 @@ func IngressLoginHandler(requiredGroups []string, signer *JWTSigner, pairs PairS
 			http.Error(w, "email domain not in allowlist", http.StatusForbidden)
 			return
 		}
+		if refuseClosedDomain(w, r, email) {
+			return
+		}
 		// Computed once, above the gate, so it's available for both the
 		// required-groups check and the login-time IdP-group capture in finish().
 		groups := splitGroups(r.Header.Get(IngressGroupsHeader))

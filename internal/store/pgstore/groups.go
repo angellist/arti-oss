@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -145,6 +146,14 @@ func (s *Store) CallerGroups(ctx context.Context, caller string) ([]string, erro
 	if caller == "" {
 		return nil, nil
 	}
+	if a := s.metadataAuthority(ctx); a != nil && a.caller == caller {
+		groups, err := a.groups()
+		return slices.Clone(groups), err
+	}
+	return s.callerGroups(ctx, caller)
+}
+
+func (s *Store) callerGroups(ctx context.Context, caller string) ([]string, error) {
 	snap, err := s.groupSnapshot(ctx)
 	if err != nil {
 		return nil, err

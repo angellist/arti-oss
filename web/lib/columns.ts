@@ -123,7 +123,7 @@ export const COLUMNS: ColumnDef[] = [
     sort: "views",
     width: 88,
     minWidth: 64,
-    defaultVisible: true,
+    defaultVisible: false,
     numeric: true,
     help: "views across every version of the slug",
   },
@@ -136,7 +136,7 @@ export const COLUMNS: ColumnDef[] = [
     defaultVisible: true,
     help: "when this version was uploaded",
   },
-  // ── opt-in below ────────────────────────────────────────────────────────
+  // ── opt-in below; `views` above is opt-in too but keeps its slot ───────
   {
     key: "comments",
     label: "comments",
@@ -411,7 +411,7 @@ export function setWidth(prefs: ColumnPrefs, key: ColumnKey, px: number): Column
 
 // ─── cookie persistence ──────────────────────────────────────────────────
 //
-// A cookie rather than localStorage on purpose: app/page.tsx reads it during
+// A cookie rather than localStorage on purpose: app/(catalog)/page.tsx reads it during
 // SSR and hands the prefs to CatalogTable as its initial state, so the first
 // paint is already the user's layout. With localStorage the server would render
 // the default columns and the client would reshuffle them on hydrate — a

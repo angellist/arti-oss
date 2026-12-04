@@ -89,6 +89,15 @@ describe("auditRows", () => {
   });
 });
 
+describe("auditRows with a never-expiring key", () => {
+  it("keeps it Active with no expiry date", () => {
+    const k = { ...audit.api_keys[0], id: "k3", expires_at: null };
+    const [row] = auditRows({ ...audit, api_keys: [k] });
+    expect(row.status).toBe("Active");
+    expect(row.expires).toBeNull();
+  });
+});
+
 describe("usageCredLabel", () => {
   it("names an API key by its owner-given name and the unstored kinds plainly", () => {
     expect(usageCredLabel("apikey:k1", audit)).toBe("API key ci");

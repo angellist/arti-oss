@@ -40,7 +40,7 @@ arti edit   <UUID|SLUG> [-v N] [--title T] [--description D] [--label L ... | --
                          [--scope S ... | --clear-scopes] [--comments | --no-comments]
 arti access <UUID|SLUG> [--access GLOB ... | --private] [--write-access GLOB ... | --write-private]
 arti get    <UUID|SLUG> [-v N] [-q | -m] [--extract DIR]
-arti ls     [UUID] [--type …] [--creator EMAIL] [--label L ...] [--limit N] [--include-archived]
+arti ls     [UUID] [--type …] [--creator EMAIL] [--access EMAIL] [--label L ...] [--limit N] [--include-archived]
 arti versions <SLUG> · arti url <UUID|SLUG> · arti search <QUERY> · arti rm <UUID|SLUG> [-y]
 arti login | logout | whoami · arti version | update
 ```

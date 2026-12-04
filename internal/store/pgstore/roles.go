@@ -239,7 +239,13 @@ func (s *Store) CallerAccess(ctx context.Context, caller string) (roleNames []st
 // HasPermission reports whether the caller holds permission p. This is the
 // per-request capability check that replaces auth.IsAdmin across the codebase.
 func (s *Store) HasPermission(ctx context.Context, caller string, p rbac.Permission) (bool, error) {
-	perms, err := s.EffectivePermissions(ctx, caller)
+	var perms map[string]struct{}
+	var err error
+	if a := s.metadataAuthority(ctx); a != nil && a.caller == strings.ToLower(strings.TrimSpace(caller)) {
+		perms, err = a.permissions()
+	} else {
+		perms, err = s.EffectivePermissions(ctx, caller)
+	}
 	if err != nil {
 		return false, err
 	}

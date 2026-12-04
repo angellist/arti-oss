@@ -13,7 +13,7 @@ import (
 )
 
 const getArtifact = `-- name: GetArtifact :one
-SELECT artifact_id, artifact_type, named_slug, version, title, description, content_type, inline_content, blob_ref, sha256, size_bytes, creator, scope, labels, metadata, created_at, modified_at, deleted_at, allowed_access, scopes, allowed_write, comments_enabled, written_via, written_via_name, map_id, asserted_by FROM artifacts WHERE artifact_id = $1
+SELECT artifact_id, artifact_type, named_slug, version, title, description, content_type, inline_content, blob_ref, sha256, size_bytes, creator, scope, labels, metadata, created_at, modified_at, deleted_at, allowed_access, scopes, allowed_write, comments_enabled, written_via, written_via_name, map_id, asserted_by, write_origin FROM artifacts WHERE artifact_id = $1
 `
 
 func (q *Queries) GetArtifact(ctx context.Context, artifactID pgtype.UUID) (Artifact, error) {
@@ -46,12 +46,13 @@ func (q *Queries) GetArtifact(ctx context.Context, artifactID pgtype.UUID) (Arti
 		&i.WrittenViaName,
 		&i.MapID,
 		&i.AssertedBy,
+		&i.WriteOrigin,
 	)
 	return i, err
 }
 
 const getArtifactBySHA = `-- name: GetArtifactBySHA :one
-SELECT artifact_id, artifact_type, named_slug, version, title, description, content_type, inline_content, blob_ref, sha256, size_bytes, creator, scope, labels, metadata, created_at, modified_at, deleted_at, allowed_access, scopes, allowed_write, comments_enabled, written_via, written_via_name, map_id, asserted_by FROM artifacts WHERE sha256 = $1 AND deleted_at IS NULL LIMIT 1
+SELECT artifact_id, artifact_type, named_slug, version, title, description, content_type, inline_content, blob_ref, sha256, size_bytes, creator, scope, labels, metadata, created_at, modified_at, deleted_at, allowed_access, scopes, allowed_write, comments_enabled, written_via, written_via_name, map_id, asserted_by, write_origin FROM artifacts WHERE sha256 = $1 AND deleted_at IS NULL LIMIT 1
 `
 
 func (q *Queries) GetArtifactBySHA(ctx context.Context, sha256 *string) (Artifact, error) {
@@ -84,12 +85,13 @@ func (q *Queries) GetArtifactBySHA(ctx context.Context, sha256 *string) (Artifac
 		&i.WrittenViaName,
 		&i.MapID,
 		&i.AssertedBy,
+		&i.WriteOrigin,
 	)
 	return i, err
 }
 
 const getArtifactBySlugVersion = `-- name: GetArtifactBySlugVersion :one
-SELECT artifact_id, artifact_type, named_slug, version, title, description, content_type, inline_content, blob_ref, sha256, size_bytes, creator, scope, labels, metadata, created_at, modified_at, deleted_at, allowed_access, scopes, allowed_write, comments_enabled, written_via, written_via_name, map_id, asserted_by FROM artifacts
+SELECT artifact_id, artifact_type, named_slug, version, title, description, content_type, inline_content, blob_ref, sha256, size_bytes, creator, scope, labels, metadata, created_at, modified_at, deleted_at, allowed_access, scopes, allowed_write, comments_enabled, written_via, written_via_name, map_id, asserted_by, write_origin FROM artifacts
 WHERE named_slug = $1 AND version = $2 AND deleted_at IS NULL
 `
 
@@ -128,68 +130,13 @@ func (q *Queries) GetArtifactBySlugVersion(ctx context.Context, arg GetArtifactB
 		&i.WrittenViaName,
 		&i.MapID,
 		&i.AssertedBy,
+		&i.WriteOrigin,
 	)
 	return i, err
 }
 
-const getArtifactsByIDs = `-- name: GetArtifactsByIDs :many
-SELECT artifact_id, artifact_type, named_slug, version, title, description, content_type, inline_content, blob_ref, sha256, size_bytes, creator, scope, labels, metadata, created_at, modified_at, deleted_at, allowed_access, scopes, allowed_write, comments_enabled, written_via, written_via_name, map_id, asserted_by FROM artifacts WHERE artifact_id = ANY($1::uuid[])
-`
-
-// GetArtifactsByIDs — batch fetch by a set of IDs, used by the OpenSearch
-// search path to hydrate full rows from Postgres after BM25 ranking. Ordering
-// is not significant (the caller re-orders by the OpenSearch hit order).
-// Defined as a sqlc query rather than a hand-written `SELECT *` + RowToStructByPos
-// so the column list stays in sync with the sqlc.Artifact struct via codegen.
-func (q *Queries) GetArtifactsByIDs(ctx context.Context, ids []pgtype.UUID) ([]Artifact, error) {
-	rows, err := q.db.Query(ctx, getArtifactsByIDs, ids)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []Artifact{}
-	for rows.Next() {
-		var i Artifact
-		if err := rows.Scan(
-			&i.ArtifactID,
-			&i.ArtifactType,
-			&i.NamedSlug,
-			&i.Version,
-			&i.Title,
-			&i.Description,
-			&i.ContentType,
-			&i.InlineContent,
-			&i.BlobRef,
-			&i.SHA256,
-			&i.SizeBytes,
-			&i.Creator,
-			&i.Scope,
-			&i.Labels,
-			&i.Metadata,
-			&i.CreatedAt,
-			&i.ModifiedAt,
-			&i.DeletedAt,
-			&i.AllowedAccess,
-			&i.Scopes,
-			&i.AllowedWrite,
-			&i.CommentsEnabled,
-			&i.WrittenVia,
-			&i.WrittenViaName,
-			&i.MapID,
-			&i.AssertedBy,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const getLatestArtifactBySlug = `-- name: GetLatestArtifactBySlug :one
-SELECT artifact_id, artifact_type, named_slug, version, title, description, content_type, inline_content, blob_ref, sha256, size_bytes, creator, scope, labels, metadata, created_at, modified_at, deleted_at, allowed_access, scopes, allowed_write, comments_enabled, written_via, written_via_name, map_id, asserted_by FROM artifacts
+SELECT artifact_id, artifact_type, named_slug, version, title, description, content_type, inline_content, blob_ref, sha256, size_bytes, creator, scope, labels, metadata, created_at, modified_at, deleted_at, allowed_access, scopes, allowed_write, comments_enabled, written_via, written_via_name, map_id, asserted_by, write_origin FROM artifacts
 WHERE named_slug = $1 AND deleted_at IS NULL
 ORDER BY version DESC
 LIMIT 1
@@ -225,12 +172,13 @@ func (q *Queries) GetLatestArtifactBySlug(ctx context.Context, namedSlug *string
 		&i.WrittenViaName,
 		&i.MapID,
 		&i.AssertedBy,
+		&i.WriteOrigin,
 	)
 	return i, err
 }
 
 const getLatestArtifactBySlugAnyState = `-- name: GetLatestArtifactBySlugAnyState :one
-SELECT artifact_id, artifact_type, named_slug, version, title, description, content_type, inline_content, blob_ref, sha256, size_bytes, creator, scope, labels, metadata, created_at, modified_at, deleted_at, allowed_access, scopes, allowed_write, comments_enabled, written_via, written_via_name, map_id, asserted_by FROM artifacts
+SELECT artifact_id, artifact_type, named_slug, version, title, description, content_type, inline_content, blob_ref, sha256, size_bytes, creator, scope, labels, metadata, created_at, modified_at, deleted_at, allowed_access, scopes, allowed_write, comments_enabled, written_via, written_via_name, map_id, asserted_by, write_origin FROM artifacts
 WHERE named_slug = $1
 ORDER BY version DESC
 LIMIT 1
@@ -273,22 +221,23 @@ func (q *Queries) GetLatestArtifactBySlugAnyState(ctx context.Context, namedSlug
 		&i.WrittenViaName,
 		&i.MapID,
 		&i.AssertedBy,
+		&i.WriteOrigin,
 	)
 	return i, err
 }
 
 const getLatestArtifactBySlugForCaller = `-- name: GetLatestArtifactBySlugForCaller :one
-SELECT artifact_id, artifact_type, named_slug, version, title, description, content_type, inline_content, blob_ref, sha256, size_bytes, creator, scope, labels, metadata, created_at, modified_at, deleted_at, allowed_access, scopes, allowed_write, comments_enabled, written_via, written_via_name, map_id, asserted_by FROM artifacts
+SELECT artifact_id, artifact_type, named_slug, version, title, description, content_type, inline_content, blob_ref, sha256, size_bytes, creator, scope, labels, metadata, created_at, modified_at, deleted_at, allowed_access, scopes, allowed_write, comments_enabled, written_via, written_via_name, map_id, asserted_by, write_origin FROM artifacts
 WHERE named_slug = $1
   AND deleted_at IS NULL
   AND (
-    creator = $2
+    lower(creator) = lower($2)
     OR allowed_access && $3::text[]
     OR EXISTS (
       SELECT 1 FROM unnest(allowed_access) p
       WHERE p = '*'
          OR lower(p) = lower($2)
-         OR lower($2) LIKE lower(translate(replace(replace(p, '%', '\%'), '_', '\_'), '*?', '%_')) ESCAPE '\'
+         OR lower($2) LIKE lower(translate(replace(replace(replace(p, '\', '\\'), '%', '\%'), '_', '\_'), '*?', '%_')) ESCAPE '\'
     )
   )
 ORDER BY version DESC
@@ -338,8 +287,23 @@ func (q *Queries) GetLatestArtifactBySlugForCaller(ctx context.Context, arg GetL
 		&i.WrittenViaName,
 		&i.MapID,
 		&i.AssertedBy,
+		&i.WriteOrigin,
 	)
 	return i, err
+}
+
+const getLatestArtifactIDBySlug = `-- name: GetLatestArtifactIDBySlug :one
+SELECT artifact_id FROM artifacts
+WHERE named_slug = $1 AND deleted_at IS NULL
+ORDER BY version DESC
+LIMIT 1
+`
+
+func (q *Queries) GetLatestArtifactIDBySlug(ctx context.Context, namedSlug *string) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, getLatestArtifactIDBySlug, namedSlug)
+	var artifact_id pgtype.UUID
+	err := row.Scan(&artifact_id)
+	return artifact_id, err
 }
 
 const hardDeleteArtifact = `-- name: HardDeleteArtifact :execrows
@@ -360,12 +324,12 @@ INSERT INTO artifacts (
     title, description, content_type,
     inline_content, blob_ref, sha256, size_bytes,
     creator, scope, scopes, labels, metadata, allowed_access, allowed_write,
-    comments_enabled, written_via, written_via_name, map_id, asserted_by
+    comments_enabled, written_via, written_via_name, write_origin, map_id, asserted_by
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21,
-    $22::uuid, $23
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22,
+    $23::uuid, $24
 )
-RETURNING artifact_id, artifact_type, named_slug, version, title, description, content_type, inline_content, blob_ref, sha256, size_bytes, creator, scope, labels, metadata, created_at, modified_at, deleted_at, allowed_access, scopes, allowed_write, comments_enabled, written_via, written_via_name, map_id, asserted_by
+RETURNING artifact_id, artifact_type, named_slug, version, title, description, content_type, inline_content, blob_ref, sha256, size_bytes, creator, scope, labels, metadata, created_at, modified_at, deleted_at, allowed_access, scopes, allowed_write, comments_enabled, written_via, written_via_name, map_id, asserted_by, write_origin
 `
 
 type InsertArtifactParams struct {
@@ -390,6 +354,7 @@ type InsertArtifactParams struct {
 	CommentsEnabled bool
 	WrittenVia      *string
 	WrittenViaName  *string
+	WriteOrigin     json.RawMessage
 	MapID           pgtype.UUID
 	AssertedBy      *string
 }
@@ -417,6 +382,7 @@ func (q *Queries) InsertArtifact(ctx context.Context, arg InsertArtifactParams) 
 		arg.CommentsEnabled,
 		arg.WrittenVia,
 		arg.WrittenViaName,
+		arg.WriteOrigin,
 		arg.MapID,
 		arg.AssertedBy,
 	)
@@ -448,13 +414,14 @@ func (q *Queries) InsertArtifact(ctx context.Context, arg InsertArtifactParams) 
 		&i.WrittenViaName,
 		&i.MapID,
 		&i.AssertedBy,
+		&i.WriteOrigin,
 	)
 	return i, err
 }
 
 const listArtifactVersions = `-- name: ListArtifactVersions :many
 
-SELECT artifact_id, artifact_type, named_slug, version, title, description, content_type, inline_content, blob_ref, sha256, size_bytes, creator, scope, labels, metadata, created_at, modified_at, deleted_at, allowed_access, scopes, allowed_write, comments_enabled, written_via, written_via_name, map_id, asserted_by FROM artifacts
+SELECT artifact_id, artifact_type, named_slug, version, title, description, content_type, inline_content, blob_ref, sha256, size_bytes, creator, scope, labels, metadata, created_at, modified_at, deleted_at, allowed_access, scopes, allowed_write, comments_enabled, written_via, written_via_name, map_id, asserted_by, write_origin FROM artifacts
 WHERE named_slug = $1 AND deleted_at IS NULL
 ORDER BY version DESC
 `
@@ -500,6 +467,7 @@ func (q *Queries) ListArtifactVersions(ctx context.Context, namedSlug *string) (
 			&i.WrittenViaName,
 			&i.MapID,
 			&i.AssertedBy,
+			&i.WriteOrigin,
 		); err != nil {
 			return nil, err
 		}

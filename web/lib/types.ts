@@ -85,7 +85,9 @@ export interface ArtifactInfo {
 
 export interface ArtifactListResponse {
   artifacts: ArtifactInfo[];
+  // -1 when the request asked for total=skip and the server did not count.
   total: number;
+  has_more?: boolean;
 }
 
 export interface PackageManifest {
@@ -303,7 +305,8 @@ export interface ApiKey {
   owner_email: string;
   scopes: string[];
   created_at: string;
-  expires_at: string;
+  // null: never expires
+  expires_at: string | null;
   last_used_at: string | null;
   revoked_at: string | null;
 }
@@ -431,7 +434,7 @@ export interface CredentialAudit {
     key_prefix: string;
     scopes: string[];
     created_at: string;
-    expires_at: string;
+    expires_at: string | null;
     last_used_at: string | null;
     revoked_at: string | null;
   }[];

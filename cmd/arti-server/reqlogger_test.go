@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -13,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/angellist/arti-oss/internal/httperr"
 )
 
 // The access log exists to observe real traffic; the kube-probe's /healthz
@@ -84,23 +87,49 @@ func TestReqLoggerKeeps500WhenClientIsStillConnected(t *testing.T) {
 	}
 }
 
-// A 2xx that the client abandoned mid-download is still a request the server
-// served correctly. Only a would-be server fault is reclassified, so success
-// counts and latency percentiles are unaffected.
-func TestReqLoggerKeepsSuccessStatusOnClientDisconnect(t *testing.T) {
+func TestReqLoggerRecordsStreamingClientDisconnectAs499(t *testing.T) {
 	var buf bytes.Buffer
 	l := slog.New(slog.NewTextHandler(&buf, nil))
-	h := reqLogger(l, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	defer cancel()
+	h := reqLogger(l, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("partial"))
+		cancel()
+	}))
 	req := httptest.NewRequest(http.MethodGet, "/api/artifacts", nil).WithContext(ctx)
 	h.ServeHTTP(httptest.NewRecorder(), req)
 
+	if got := buf.String(); !strings.Contains(got, "s=499") {
+		t.Errorf("abandoned stream should log 499, got: %q", got)
+	}
+}
+
+func TestReqLoggerEmptyBody(t *testing.T) {
+	var buf bytes.Buffer
+	l := slog.New(slog.NewTextHandler(&buf, nil))
+	h := reqLogger(l, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(w, io.LimitReader(strings.NewReader(""), 0))
+	}))
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/api/artifacts/00000000-0000-0000-0000-000000000000", nil))
 	if got := buf.String(); !strings.Contains(got, "s=200") {
-		t.Errorf("abandoned 200 should stay 200, got: %q", got)
+		t.Errorf("empty body should log 200, got: %q", got)
+	}
+}
+
+func TestReqLoggerStreamError(t *testing.T) {
+	var buf bytes.Buffer
+	l := slog.New(slog.NewTextHandler(&buf, nil))
+	h := reqLogger(l, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("partial"))
+		httperr.RecordStreamError(r.Context(), errors.New("upstream read failed"))
+	}))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/artifacts/00000000-0000-0000-0000-000000000000", nil))
+	if got := buf.String(); !strings.Contains(got, `stream_error="upstream read failed"`) || !strings.Contains(got, "s=200") {
+		t.Errorf("stream error missing or wire status changed in access log: %q", got)
+	}
+	if rec.Code != http.StatusOK || rec.Body.String() != "partial" {
+		t.Errorf("response = %d %q", rec.Code, rec.Body.String())
 	}
 }
 

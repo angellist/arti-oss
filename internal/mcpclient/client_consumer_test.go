@@ -34,7 +34,7 @@ func TestCallToolSendsConsumerInMetaAndHeader(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	if _, err := New().CallTool(context.Background(), srv.URL, "", "query", nil, "arti:devin-data-impact"); err != nil {
+	if _, _, err := New().CallTool(context.Background(), srv.URL, "", "query", nil, "arti:devin-data-impact"); err != nil {
 		t.Fatalf("CallTool: %v", err)
 	}
 	if initHeader != "" {
@@ -72,7 +72,7 @@ func TestCallToolSkipsHeaderForInvalidConsumer(t *testing.T) {
 	defer srv.Close()
 
 	bad := "arti:a\nb"
-	if _, err := New().CallTool(context.Background(), srv.URL, "", "query", nil, bad); err != nil {
+	if _, _, err := New().CallTool(context.Background(), srv.URL, "", "query", nil, bad); err != nil {
 		t.Fatalf("CallTool with control char in consumer: %v", err)
 	}
 	if callHeader != "" {

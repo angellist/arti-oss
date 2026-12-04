@@ -49,9 +49,16 @@ type ObjectInfo struct {
 //   - return [ErrNotFound] from Get/Stat/Delete when the key is absent;
 //   - be safe for concurrent use.
 type Store interface {
-	Put(ctx context.Context, key string, r io.Reader, opts PutOpts) (PutResult, error)
+	// Put borrows data until it returns. Implementations must not mutate it
+	// or retain it without copying.
+	Put(ctx context.Context, key string, data []byte, opts PutOpts) (PutResult, error)
 	Get(ctx context.Context, key string) (io.ReadCloser, ObjectInfo, error)
 	Stat(ctx context.Context, key string) (ObjectInfo, error)
 	Delete(ctx context.Context, key string) error
 	List(ctx context.Context, prefix string) ([]ObjectInfo, error)
+}
+
+// Seekable is the optional blob store capability for byte-range reads.
+type Seekable interface {
+	GetSeekable(ctx context.Context, key string) (io.ReadCloser, error)
 }

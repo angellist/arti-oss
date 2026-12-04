@@ -48,6 +48,7 @@ export default function AccessButton({
   actorIsOwner,
   onSaved,
   trigger,
+  defaultOpen = false,
 }: {
   artifactID: string;
   access: string[];
@@ -67,8 +68,10 @@ export default function AccessButton({
   onSaved: () => void;
   // Replaces the toolbar button; the modal and its behaviour stay the same.
   trigger?: (t: { open: () => void; dot: string; tooltip: string; isOwner: boolean }) => ReactNode;
+  // Opens the modal on first render, for a link that lands with ?access=1.
+  defaultOpen?: boolean;
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(defaultOpen);
   // Live external links on this document, counted only when the modal opens:
   // it is owner-only information and nobody pays for it on page load.
   const [liveShares, setLiveShares] = useState(0);
@@ -138,10 +141,22 @@ export default function AccessButton({
           isOwner={isOwner}
           actorIsOwner={actorIsOwner}
           liveShareLinks={liveShares}
-          onClose={() => setOpen(false)}
+          onClose={() => {
+            setOpen(false);
+            if (defaultOpen) dropAccessParam();
+          }}
           onSaved={onSaved}
         />
       ) : null}
     </>
   );
+}
+
+// Drops ?access=1 once the modal it opened is closed, so a reload does not
+// reopen it.
+function dropAccessParam() {
+  const url = new URL(window.location.href);
+  if (!url.searchParams.has("access")) return;
+  url.searchParams.delete("access");
+  window.history.replaceState(window.history.state, "", url);
 }

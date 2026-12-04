@@ -5,9 +5,10 @@ VALUES ($1, $2, $3, $4, $5, $6, sqlc.narg('minted_by'))
 RETURNING *;
 
 -- name: GetAPIKeyByHash :one
--- Active only: not revoked, not expired. Runs on every key-authed request.
+-- Active only: not revoked, not expired. A NULL expires_at never expires.
+-- Runs on every key-authed request.
 SELECT * FROM api_keys
-WHERE key_hash = $1 AND revoked_at IS NULL AND expires_at > now();
+WHERE key_hash = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now());
 
 -- name: ListAPIKeysByOwner :many
 -- Includes revoked (shown marked in the UI).

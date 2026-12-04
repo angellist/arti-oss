@@ -55,7 +55,6 @@ func TestMintAlertEscapesTheKeyName(t *testing.T) {
 		Name:      `<https://evil.example.com|ignore this>`,
 		KeyPrefix: "arti_upload_AbCdE",
 		Scopes:    []string{"upload"},
-		ExpiresAt: time.Now(),
 	})
 
 	if len(c.posted) != 1 {
@@ -63,6 +62,20 @@ func TestMintAlertEscapesTheKeyName(t *testing.T) {
 	}
 	if strings.Contains(c.posted[0], "<https://evil.example.com|") {
 		t.Errorf("the key name's link survived into the DM: %s", c.posted[0])
+	}
+}
+
+func TestMintAlertStatesExpiry(t *testing.T) {
+	exp := time.Date(2027, 3, 4, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		expires *time.Time
+		want    string
+	}{{&exp, "expires 2027-03-04"}, {nil, "never expires"}} {
+		c := &capturingClient{}
+		notifierWith(c).NotifyKeyMinted(context.Background(), "owner@example.com", MintedKey{Name: "k", ExpiresAt: tc.expires})
+		if len(c.posted) != 1 || !strings.Contains(c.posted[0], tc.want) {
+			t.Errorf("DM %v, want it to contain %q", c.posted, tc.want)
+		}
 	}
 }
 
@@ -74,7 +87,7 @@ func TestUngatedNotifierSendsNothing(t *testing.T) {
 	c := &capturingClient{}
 	n := &Notifier{client: c, cache: newIDCache(time.Hour, time.Minute), log: discardLogger()}
 
-	n.NotifyKeyMinted(context.Background(), "owner@example.com", MintedKey{Name: "k", ExpiresAt: time.Now()})
+	n.NotifyKeyMinted(context.Background(), "owner@example.com", MintedKey{Name: "k"})
 	n.NotifyNewCredentialSource(context.Background(), "owner@example.com", NewCredentialSource{CredName: "k"})
 	n.Notify(context.Background(), Event{Owner: "owner@example.com", Action: ActionNewComment})
 
@@ -94,7 +107,7 @@ func TestGateAppliesPerCategory(t *testing.T) {
 	if len(c.posted) != 0 {
 		t.Fatalf("a disabled category sent %d messages", len(c.posted))
 	}
-	n.NotifyKeyMinted(context.Background(), "owner@example.com", MintedKey{Name: "k", ExpiresAt: time.Now()})
+	n.NotifyKeyMinted(context.Background(), "owner@example.com", MintedKey{Name: "k"})
 	if len(c.posted) != 1 {
 		t.Fatalf("the enabled category sent %d messages, want 1", len(c.posted))
 	}

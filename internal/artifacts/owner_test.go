@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/angellist/arti-oss/internal/artifacts"
+	"github.com/angellist/arti-oss/internal/rbac"
 	"github.com/angellist/arti-oss/internal/store/blob"
 	"github.com/angellist/arti-oss/internal/store/pgstore"
 )
@@ -35,11 +36,11 @@ func TestTransferOwner_OwnerOnly(t *testing.T) {
 		t.Fatalf("bob content version: %v", err)
 	}
 
-	if _, err := svc.TransferOwner(ctx, slug, "bob@example.com", "bob@example.com", true); err == nil {
+	if _, err := svc.TransferOwner(ctx, slug, "bob@example.com", "bob@example.com", true, true); err == nil {
 		t.Fatal("a delegated writer must not transfer ownership to themselves")
 	}
 
-	resp, err := svc.TransferOwner(ctx, slug, "carol@example.com", "alice@example.com", true)
+	resp, err := svc.TransferOwner(ctx, slug, "carol@example.com", "alice@example.com", true, true)
 	if err != nil {
 		t.Fatalf("owner transfer: %v", err)
 	}
@@ -48,10 +49,10 @@ func TestTransferOwner_OwnerOnly(t *testing.T) {
 	}
 
 	// Authority moved with it: alice is now an ordinary writer, carol decides.
-	if _, err := svc.TransferOwner(ctx, slug, "alice@example.com", "alice@example.com", true); err == nil {
+	if _, err := svc.TransferOwner(ctx, slug, "alice@example.com", "alice@example.com", true, true); err == nil {
 		t.Fatal("the former owner must not be able to take the document back")
 	}
-	if _, err := svc.TransferOwner(ctx, slug, "alice@example.com", "carol@example.com", true); err != nil {
+	if _, err := svc.TransferOwner(ctx, slug, "alice@example.com", "carol@example.com", true, true); err != nil {
 		t.Fatalf("new owner transferring back: %v", err)
 	}
 }
@@ -72,7 +73,7 @@ func TestTransferOwner_NoExistenceOracle(t *testing.T) {
 	}, "alice@example.com"); err != nil {
 		t.Fatalf("seed private: %v", err)
 	}
-	if _, err := svc.TransferOwner(ctx, private, "mallory@example.com", "mallory@example.com", true); !errors.Is(err, pgstore.ErrNotFound) {
+	if _, err := svc.TransferOwner(ctx, private, "mallory@example.com", "mallory@example.com", true, true); !errors.Is(err, pgstore.ErrNotFound) {
 		t.Fatalf("stranger on a private slug: err = %v, want ErrNotFound", err)
 	}
 
@@ -84,7 +85,7 @@ func TestTransferOwner_NoExistenceOracle(t *testing.T) {
 	}, "alice@example.com"); err != nil {
 		t.Fatalf("seed open: %v", err)
 	}
-	_, err := svc.TransferOwner(ctx, open, "bob@example.com", "bob@example.com", true)
+	_, err := svc.TransferOwner(ctx, open, "bob@example.com", "bob@example.com", true, true)
 	if err == nil {
 		t.Fatal("a reader must not transfer a document they do not own")
 	}
@@ -105,7 +106,7 @@ func TestTransferOwner_RejectsNonEmail(t *testing.T) {
 		t.Fatalf("seed: %v", err)
 	}
 	for _, bad := range []string{"", "group:eng", "alice", "*@example.com"} {
-		if _, err := svc.TransferOwner(ctx, slug, bad, "alice@example.com", true); err == nil {
+		if _, err := svc.TransferOwner(ctx, slug, bad, "alice@example.com", true, true); err == nil {
 			t.Fatalf("transfer to %q must be rejected", bad)
 		}
 	}
@@ -182,7 +183,7 @@ func TestTransferOwner_NewOwnerCanReadRestrictedDoc(t *testing.T) {
 	if _, err := svc.GetBySlug(ctx, slug, nil, "carol@example.com"); !errors.Is(err, pgstore.ErrNotFound) {
 		t.Fatalf("carol reading before transfer: err = %v, want ErrNotFound", err)
 	}
-	if _, err := svc.TransferOwner(ctx, slug, "carol@example.com", "alice@example.com", true); err != nil {
+	if _, err := svc.TransferOwner(ctx, slug, "carol@example.com", "alice@example.com", true, true); err != nil {
 		t.Fatalf("transfer: %v", err)
 	}
 	info, err := svc.GetBySlug(ctx, slug, nil, "carol@example.com")
@@ -191,5 +192,38 @@ func TestTransferOwner_NewOwnerCanReadRestrictedDoc(t *testing.T) {
 	}
 	if info.CanWrite == nil || !*info.CanWrite {
 		t.Fatalf("new owner can_write = %v, want true", info.CanWrite)
+	}
+}
+
+// Skipping the new owner's DM hides an authority change from the person who
+// gained it, so an owner cannot do it; only an admin running a batch move can.
+func TestTransferOwner_NoNotifyIsAdminOnly(t *testing.T) {
+	ctx := context.Background()
+	st := pgstore.New(newPool(t), blob.NewInMemory(), pgstore.Config{})
+	svc := artifacts.NewService(st, "http://localhost", nil, nil)
+
+	const admin = "quiet-transfer-admin@example.com"
+	if err := st.AssignRole(ctx, rbac.PrincipalUser, admin, rbac.RoleAdmin, "test"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.UnassignRole(ctx, rbac.PrincipalUser, admin, rbac.RoleAdmin) })
+
+	slug := uniqueSlug("quiet-transfer")
+	if _, err := svc.Create(ctx, artifacts.CreateRequest{
+		NamedSlug: &slug, Title: "doc", ContentType: "text/markdown", Content: "v1",
+	}, "alice@example.com"); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	if _, err := svc.TransferOwner(ctx, slug, "bob@example.com", "alice@example.com", true, false); err == nil {
+		t.Fatal("an owner must not transfer without notifying the new owner")
+	}
+
+	resp, err := svc.TransferOwner(ctx, slug, "bob@example.com", admin, true, false)
+	if err != nil {
+		t.Fatalf("admin quiet transfer: %v", err)
+	}
+	if resp.PreviousOwner != "alice@example.com" || resp.Owner != "bob@example.com" {
+		t.Fatalf("transfer = %+v; the refused quiet transfer must not have moved the owner", resp)
 	}
 }

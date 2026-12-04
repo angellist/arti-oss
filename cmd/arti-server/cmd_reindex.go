@@ -94,6 +94,7 @@ func (c *ReindexCmd) Run(_ *kong.Context) error {
 			Limit:           batchSize,
 			Offset:          offset,
 			IncludeArchived: true,
+			WithContent:     true,
 		})
 		if lerr != nil {
 			return fmt.Errorf("list artifacts at offset %d: %w", offset, lerr)

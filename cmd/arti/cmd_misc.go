@@ -198,6 +198,7 @@ type LsCmd struct {
 	Ident    string   `arg:"" optional:"" help:"UUID → list entries inside a PACKAGE; empty → catalog"`
 	Type     string   `help:"TEXT|PACKAGE"`
 	Creator  string   `help:"creator email"`
+	Access   string   `help:"email that is the creator or listed in allowed_access/allowed_write (literal, case-insensitive)"`
 	Scope    string   `help:"scope"`
 	Label    []string `help:"label (repeatable)"`
 	Limit    int      `default:"50"`
@@ -224,7 +225,7 @@ func (l *LsCmd) Run(cli *CLI) error {
 		return nil
 	}
 	qs := QS(
-		"type", l.Type, "creator", l.Creator, "scope", l.Scope,
+		"type", l.Type, "creator", l.Creator, "access", l.Access, "scope", l.Scope,
 		"label", l.Label, "limit", l.Limit, "offset", l.Offset,
 		"include_archived", l.Archived,
 	)
@@ -267,7 +268,9 @@ func (s *SearchCmd) Run(cli *CLI) error {
 }
 
 type VersionsCmd struct {
-	Slug string `arg:""`
+	Slug   string `arg:""`
+	Limit  *int   `help:"Maximum versions to return (1–500); omitted returns all."`
+	Before *int32 `help:"Return versions strictly below this version."`
 }
 
 func (v *VersionsCmd) Run(cli *CLI) error {
@@ -276,12 +279,27 @@ func (v *VersionsCmd) Run(cli *CLI) error {
 		return err
 	}
 	var resp struct {
-		Versions []metaResp `json:"versions"`
+		Versions          []metaResp `json:"versions"`
+		NextBeforeVersion *int32     `json:"next_before_version"`
 	}
-	if err := c.DoJSON("GET", "/api/artifacts/by-slug/"+url.PathEscape(v.Slug)+"/versions", nil, &resp); err != nil {
+	qs := url.Values{}
+	if v.Limit != nil {
+		qs.Set("limit", fmt.Sprint(*v.Limit))
+	}
+	if v.Before != nil {
+		qs.Set("before_version", fmt.Sprint(*v.Before))
+	}
+	path := "/api/artifacts/by-slug/" + url.PathEscape(v.Slug) + "/versions"
+	if len(qs) > 0 {
+		path += "?" + qs.Encode()
+	}
+	if err := c.DoJSON("GET", path, nil, &resp); err != nil {
 		return err
 	}
 	printRows(resp.Versions, int64(len(resp.Versions)))
+	if resp.NextBeforeVersion != nil {
+		fmt.Fprintf(os.Stderr, "Next page: --before %d\n", *resp.NextBeforeVersion)
+	}
 	return nil
 }
 

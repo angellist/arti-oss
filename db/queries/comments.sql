@@ -9,12 +9,12 @@ SELECT * FROM comment_threads WHERE thread_id = $1;
 -- name: ListThreadsByArtifact :many
 SELECT * FROM comment_threads
 WHERE artifact_id = $1
+AND (sqlc.arg(include_resolved)::boolean OR status <> 'resolved')
 ORDER BY created_at;
 
--- name: ListCommentsByArtifact :many
+-- name: ListCommentsByThreads :many
 SELECT c.* FROM comments c
-JOIN comment_threads t ON c.thread_id = t.thread_id
-WHERE t.artifact_id = $1 AND c.deleted_at IS NULL
+WHERE c.thread_id = ANY(sqlc.arg(thread_ids)::uuid[]) AND c.deleted_at IS NULL
 ORDER BY c.created_at;
 
 -- name: ListCommentsByThread :many

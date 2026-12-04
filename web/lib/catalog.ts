@@ -1,5 +1,7 @@
+import type { ListParams, SortDir, SortField } from "./arti";
+
 // Single source of truth for translating the catalog's URL params into the
-// view state that both the server query (app/page.tsx) and the table
+// view state that both the server query (app/(catalog)/page.tsx) and the table
 // rendering (components/CatalogTable.tsx) key off. Both read the SAME keys
 // through this helper so their interpretation can never drift — divergent
 // per-consumer parsing of one query string is a class of bug this catalog
@@ -13,7 +15,7 @@ export const SHOW_ARCHIVED_KEY = "arch";
 
 // URL key for the reveal-on-demand search bar. UI-only (see `searchOpen`): it
 // governs whether the search/toggle bar is shown at the top of the listing,
-// not what the server query returns, so app/page.tsx never reads it. Clicking
+// not what the server query returns, so app/(catalog)/page.tsx never reads it. Clicking
 // SEARCH in the rail sets `find=1`; it's omitted at the default so a plain
 // catalog link stays clean.
 export const SEARCH_OPEN_KEY = "find";
@@ -40,6 +42,22 @@ export function catalogQuery(get: (key: string) => string | null | undefined): s
   return q ? `${q} ${EXCLUDE_ATTACHMENTS}` : EXCLUDE_ATTACHMENTS;
 }
 
+export function catalogListParams(get: (key: string) => string | null | undefined): ListParams {
+  const view = catalogView(get);
+  const page = Math.max(1, parseInt(get("page") ?? "1", 10) || 1);
+  return {
+    type: get("type") || undefined,
+    q: catalogQuery(get),
+    slug: get("slug") || undefined,
+    order_by: (get("order_by") || undefined) as SortField | undefined,
+    order_dir: (get("order_dir") || undefined) as SortDir | undefined,
+    limit: 50,
+    offset: (page - 1) * 50,
+    all_versions: view.allVersions || undefined,
+    include_archived: view.drilledIntoSlug || view.showArchived || undefined,
+  };
+}
+
 export interface CatalogView {
   // A single slug is in focus via the dedicated `slug` URL param — a
   // deterministic drill-in (e.g. clicking a slug chip). The catalog then shows
@@ -58,7 +76,7 @@ export interface CatalogView {
   // The search bar was explicitly opened via the rail's SEARCH item (URL:
   // `find=1`). UI-only — it reveals an empty bar. The bar also shows whenever a
   // query or a toggle is already active, so this only matters for the
-  // nothing-active case. app/page.tsx ignores it (no effect on the row set).
+  // nothing-active case. app/(catalog)/page.tsx ignores it (no effect on the row set).
   searchOpen: boolean;
 }
 
@@ -77,7 +95,7 @@ export function catalogView(
 }
 
 // Every URL param that changes WHICH rows the catalog shows — the filters and
-// sort that app/page.tsx passes to the API, plus the page number. `find` is
+// sort that app/(catalog)/page.tsx passes to the API, plus the page number. `find` is
 // deliberately absent: it only reveals the search bar and leaves the row set
 // alone.
 //

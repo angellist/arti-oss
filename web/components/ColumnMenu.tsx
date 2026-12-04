@@ -30,6 +30,7 @@ export default function ColumnMenu({
   onToggle,
   onReset,
   onClose,
+  triggerRef,
 }: {
   x: number;
   y: number;
@@ -38,6 +39,8 @@ export default function ColumnMenu({
   onToggle: (key: ColumnKey) => void;
   onReset: () => void;
   onClose: () => void;
+  /** The button that toggles this menu; pressing it is left to its own click handler. */
+  triggerRef?: React.RefObject<HTMLElement | null>;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ left: x, top: y });
@@ -59,7 +62,9 @@ export default function ColumnMenu({
 
   useEffect(() => {
     const onDown = (e: MouseEvent) => {
-      if (!ref.current?.contains(e.target as Node)) onClose();
+      const t = e.target as Node;
+      if (ref.current?.contains(t) || triggerRef?.current?.contains(t)) return;
+      onClose();
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -88,7 +93,7 @@ export default function ColumnMenu({
       window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("resize", onClose);
     };
-  }, [onClose]);
+  }, [onClose, triggerRef]);
 
   return createPortal(
     <div

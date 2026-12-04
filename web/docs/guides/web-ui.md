@@ -106,11 +106,11 @@ different browser starts fresh.
   entry resets columns, order, and widths in one go.
 
 Shown by default: **title**, **slug**, **v**, **creator**, **scope · labels**,
-**type**, **views**, **created**. **views** counts page views across every
-version of the slug (hover for the last 30 days). Available to switch on:
+**type**, **created**. Available to switch on:
 
 | Column | What it shows |
 | --- | --- |
+| **views** | Page views across every version of the slug (hover for the last 30 days). |
 | **comments** | Comments on *that version* — comments anchor to a version, not a slug. An amber **●** marks unresolved threads. Always on when you click into a single slug (see below). |
 | **description** | The artifact's description, truncated (full text on hover). |
 | **content type** | The MIME type as its own column. (It rides under **type** as a subline while this column is off, so it's never shown twice.) |
@@ -127,9 +127,10 @@ version the discussion landed on is part of that. It reads as a locked, greyed
 row in the column menu while it's pinned. Your own setting is untouched: the
 catalog and search results still hide the column unless you switched it on.
 
-Sorting is unchanged: click a header to sort by it. **archived** sorts like the
-default columns do; the rest of the opt-in columns have no server-side sort
-order behind them, so their headers are plain labels rather than buttons.
+Sorting is unchanged: click a header to sort by it. **views** and **archived**
+sort like the default columns do; the rest of the opt-in columns have no
+server-side sort order behind them, so their headers are plain labels rather
+than buttons.
 
 On a phone the table is replaced by one card per artifact.
 

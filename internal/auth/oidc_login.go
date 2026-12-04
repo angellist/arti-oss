@@ -212,6 +212,9 @@ func (l *OIDCLogin) CallbackHandler() http.HandlerFunc {
 			http.Error(w, "email domain not in allowlist", http.StatusForbidden)
 			return
 		}
+		if refuseClosedDomain(w, r, email) {
+			return
+		}
 		groups := claimGroups(claims[l.groupsClaim])
 		if !passesGroupGate(email, groups, l.required) {
 			http.Error(w, "user not in a required group (have: ["+strings.Join(groups, ", ")+

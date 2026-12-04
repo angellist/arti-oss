@@ -197,7 +197,7 @@ func checkStorage(ctx context.Context, cfg *config.Config) (string, bool, error)
 	// Probe object: prove reach, bucket existence, and read/write/delete
 	// permission in one pass.
 	key := fmt.Sprintf("arti-doctor-probe/%d", time.Now().UnixNano())
-	if _, err := s3.Put(ctx, key, strings.NewReader("probe"), blob.PutOpts{ContentType: "text/plain"}); err != nil {
+	if _, err := s3.Put(ctx, key, []byte("probe"), blob.PutOpts{ContentType: "text/plain"}); err != nil {
 		hint := ""
 		if cfg.Storage.Endpoint == "" {
 			hint = " (endpoint empty = real AWS S3; is the bucket created and the credential chain valid?)"

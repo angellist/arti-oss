@@ -14,14 +14,15 @@ type Row = {
   name: string;
   detail: string;
   created: string;
-  expires: string;
+  expires: string | null;
   lastUsed: string | null;
   status: "Active" | "Expired" | "Revoked";
   revokeLabel: string;
 };
 
-function status(revoked: boolean, expiresAt: string): Row["status"] {
+function status(revoked: boolean, expiresAt: string | null): Row["status"] {
   if (revoked) return "Revoked";
+  if (expiresAt === null) return "Active";
   return Date.parse(expiresAt) < Date.now() ? "Expired" : "Active";
 }
 
@@ -314,7 +315,7 @@ export default function AccessAuditModal({
                         <When iso={r.created} />
                       </td>
                       <td className={`${td} whitespace-nowrap`}>
-                        <When iso={r.expires || null} future />
+                        <When iso={r.expires || null} empty={r.expires === null ? "never" : "—"} future />
                       </td>
                       <td className={`${td} whitespace-nowrap`}>
                         <When iso={r.lastUsed} empty="never seen" />

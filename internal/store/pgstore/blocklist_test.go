@@ -254,7 +254,7 @@ func TestBlock_RefusesMapWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	write := []pgstore.MapEntryWrite{{Key: "k", Value: []byte(`"v"`)}}
-	if _, err := st.MapPut(ctx, slug, mapID, write, "map-owner@example.com", nil); err != nil {
+	if _, _, err := st.MapPut(ctx, slug, mapID, write, "map-owner@example.com", nil); err != nil {
 		t.Fatalf("precondition: map write should succeed before the block: %v", err)
 	}
 
@@ -263,7 +263,7 @@ func TestBlock_RefusesMapWrites(t *testing.T) {
 	}
 	t.Cleanup(func() { _, _ = st.RemoveBlock(ctx, slug) })
 
-	if _, err := st.MapPut(ctx, slug, mapID, write, "map-owner@example.com", nil); !errors.Is(err, pgstore.ErrNotFound) {
+	if _, _, err := st.MapPut(ctx, slug, mapID, write, "map-owner@example.com", nil); !errors.Is(err, pgstore.ErrNotFound) {
 		t.Errorf("MapPut on a blocked slug = %v, want ErrNotFound", err)
 	}
 	if _, err := st.MapDelete(ctx, slug, mapID, []string{"k"}, nil); !errors.Is(err, pgstore.ErrNotFound) {

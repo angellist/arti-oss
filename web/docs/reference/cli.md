@@ -28,6 +28,8 @@ Additional environment variables:
 |---|---|
 | `ARTI_TOKEN` | Bearer token used directly, **taking precedence over the on-disk login** — set it and you can skip `arti login` (e.g. a device-flow upload token, or a self-serve `arti_upload_…` [API key](../guides/api.md#api-keys-self-serve), in a sandbox). `cmd/arti/token.go:39` |
 | `ARTI_DISABLE_UPDATE_CHECK` | Disables the throttled "newer build available" nudge. `cmd/arti/selfupdate.go` |
+| `ARTI_ORIGIN_ENV` · `ARTI_ORIGIN_CLIENT` · `ARTI_ORIGIN_HARNESS` · `ARTI_ORIGIN_AGENT` · `ARTI_ORIGIN_SESSION` · `ARTI_ORIGIN_TURN` · `ARTI_ORIGIN_RUN` · `ARTI_ORIGIN_TRIGGER` | Declared [write provenance](../architecture/write-provenance.md) sent on every write as `X-Arti-Write-Origin`. A harness that shells out to `arti` exports these once instead of passing a flag per command. `cmd/arti/origin.go` |
+| `ARTI_WRITE_ORIGIN` | The same declaration in raw header form (`harness=sandbox, session=…`), as an alternative to the variables above. The specific variables win key by key. `client=arti-cli/<version>` is sent unless `ARTI_ORIGIN_CLIENT` overrides it, declared or not |
 
 **Auth resolution** (`loadToken`, `cmd/arti/token.go:36`): `ARTI_TOKEN` if set, else the
 saved login at `arti/token.json` in the OS user config directory (Go's
@@ -245,6 +247,7 @@ resolves to: changing access, the comment switch, minting a share link.
 |---|---|---|
 | `--to` | string | Transfer ownership to this email address. Omit to just print the current owner. |
 | `--keep-access` / `--no-keep-access` | bool | Default on: also grant the outgoing owner read and write. Write access follows the owner, so without this grant the previous owner can lose write. It only adds; `--no-keep-access` removes nothing the outgoing owner already holds. |
+| `--notify` / `--no-notify` | bool | Default on: DM the new owner on Slack. `--no-notify` is admin only, for batch moves where the new owner is told another way. |
 
 Transferring grants the new owner read access on every version, so they are
 never locked out of what they now own. Current owner or an admin only.
@@ -253,6 +256,7 @@ never locked out of what they now own. Current owner or an admin only.
 arti owner my-doc                                          # who owns it
 arti owner my-doc --to alice@example.com                   # hand it over
 arti owner my-doc --to alice@example.com --no-keep-access  # no extra grant for you
+arti owner my-doc --to alice@example.com --no-notify       # admin: no Slack DM
 ```
 
 ### `arti get`
@@ -301,6 +305,7 @@ List the catalog, or — when given a UUID — the entries inside that PACKAGE.
 |---|---|---|---|
 | `--type` | string | | `TEXT` \| `PACKAGE` (filter) |
 | `--creator` | string | | Creator email |
+| `--access` | string | | Email listed as creator, in `allowed_access`, or in `allowed_write` |
 | `--scope` | string | | Scope filter |
 | `--label` | string[] | | Label filter, repeatable |
 | `--limit` | int | 50 | |
@@ -327,7 +332,15 @@ and so on); see [Searching the catalog](../guides/search.md#structured-filters).
 
 ### `arti versions`
 
-List every version of a slug. Positional `slug` (required).
+List accessible non-deleted versions of a slug, newest first. Positional `slug`
+(required). Omit `--limit` to return the full list.
+
+| Flag | Type | Description |
+|---|---|---|
+| `--limit` | int | Maximum rows, from 1 to 500 |
+| `--before` | int | Return versions strictly below this version |
+
+When another page exists, the command prints its `--before` cursor to stderr.
 
 ### `arti url`
 

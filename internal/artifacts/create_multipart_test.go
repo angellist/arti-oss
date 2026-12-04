@@ -4,16 +4,20 @@ package artifacts_test
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
+	"os"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 
 	"github.com/angellist/arti-oss/internal/artifacts"
 	"github.com/angellist/arti-oss/internal/auth"
@@ -55,10 +59,111 @@ func buildMultipartBody(t *testing.T, includeFile bool) (*bytes.Buffer, string) 
 	return &buf, mw.FormDataContentType()
 }
 
-func authedRequest(t *testing.T, method, target string, body io.Reader, email string) *http.Request {
+func authedRequest(t testing.TB, method, target string, body io.Reader, email string) *http.Request {
 	t.Helper()
 	req := httptest.NewRequest(method, target, body)
 	return req.WithContext(auth.WithIdentity(req.Context(), email))
+}
+
+// BenchmarkCreateMultipartLarge uses the local Compose Postgres and RustFS.
+func BenchmarkCreateMultipartLarge(b *testing.B) {
+	objects, err := blob.NewS3(blob.S3Config{
+		Endpoint: "localhost:9210", AccessKey: "admin", SecretKey: "admin",
+		Bucket: "arti-test", Region: "us-east-1",
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	st := pgstore.New(newPool(b), objects, pgstore.Config{})
+	r := chi.NewRouter()
+	artifacts.Mount(r, artifacts.NewService(st, "http://localhost", nil, nil))
+
+	fixture, err := os.CreateTemp(b.TempDir(), "upload-")
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = fixture.Close() })
+	form := multipart.NewWriter(fixture)
+	if err := form.WriteField("title", "Large upload benchmark"); err != nil {
+		b.Fatal(err)
+	}
+	if err := form.WriteField("artifact_type", "ATTACHMENT"); err != nil {
+		b.Fatal(err)
+	}
+	part, err := form.CreateFormFile("file", "payload.bin")
+	if err != nil {
+		b.Fatal(err)
+	}
+	const sizeMiB = 199 // Leave room for multipart headers under the 200 MiB request cap.
+	block := bytes.Repeat([]byte{0xa5}, 1<<20)
+	hash := sha256.New()
+	dst := io.MultiWriter(part, hash)
+	for range sizeMiB {
+		if _, err := dst.Write(block); err != nil {
+			b.Fatal(err)
+		}
+	}
+	wantSHA := hex.EncodeToString(hash.Sum(nil))
+	if err := form.Close(); err != nil {
+		b.Fatal(err)
+	}
+	fixtureInfo, err := fixture.Stat()
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.SetBytes(sizeMiB << 20)
+	b.ReportAllocs()
+	for b.Loop() {
+		req := authedRequest(b, http.MethodPost, "/api/artifacts", io.NewSectionReader(fixture, 0, fixtureInfo.Size()), "bench@example.com")
+		req.Header.Set("Content-Type", form.FormDataContentType())
+		rr := httptest.NewRecorder()
+		r.ServeHTTP(rr, req)
+		b.StopTimer()
+		if req.MultipartForm != nil {
+			if err := req.MultipartForm.RemoveAll(); err != nil {
+				b.Fatal(err)
+			}
+		}
+		if rr.Code != http.StatusCreated {
+			b.Fatalf("POST /api/artifacts: got %d: %s", rr.Code, rr.Body.String())
+		}
+		var info artifacts.ArtifactInfo
+		if err := json.Unmarshal(rr.Body.Bytes(), &info); err != nil {
+			b.Fatal(err)
+		}
+		id, err := uuid.Parse(info.ArtifactID)
+		if err != nil {
+			b.Fatal(err)
+		}
+		row, err := st.GetByID(b.Context(), id)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if row.BlobRef == nil {
+			b.Fatal("missing blob reference")
+		}
+		obj, statErr := objects.Stat(b.Context(), *row.BlobRef)
+		if _, err := st.HardDeleteByID(b.Context(), id); err != nil {
+			b.Error(err)
+		}
+		if err := objects.Delete(b.Context(), *row.BlobRef); err != nil {
+			b.Error(err)
+		}
+		if statErr != nil {
+			b.Fatal(statErr)
+		}
+		if row.SHA256 == nil || *row.SHA256 != wantSHA {
+			b.Fatalf("Postgres SHA-256 does not match %s", wantSHA)
+		}
+		if obj.SHA256 != wantSHA {
+			b.Fatalf("S3 SHA-256 = %s, want %s", obj.SHA256, wantSHA)
+		}
+		if row.SizeBytes == nil || *row.SizeBytes != sizeMiB<<20 || obj.Size != sizeMiB<<20 {
+			b.Fatalf("Postgres and S3 must both store %d bytes; S3 stored %d", sizeMiB<<20, obj.Size)
+		}
+		b.StartTimer()
+	}
 }
 
 // TestCreateMultipart_HappyPath posts a multipart/form-data body containing a

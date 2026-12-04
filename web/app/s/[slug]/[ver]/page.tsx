@@ -4,7 +4,8 @@ import ArtifactViewer from "@/components/ArtifactViewer";
 import FullPageView from "@/components/FullPageView";
 import StaleVersionBanner from "@/components/StaleVersionBanner";
 import EmbedViewerReport from "@/components/EmbedViewerReport";
-import { ArtiError, fetchContent, fetchPackageFile, getBySlug, getMe, listPackageFiles } from "@/lib/arti";
+import { ArtiError, fetchContent, fetchPackageFile, getMe, listPackageFiles } from "@/lib/arti";
+import { getBySlugOnce } from "@/lib/arti-server";
 import { fullPageKind, isFullPageView, isTextualContentType, resolvePackageEntry, textScaleFromParam } from "@/lib/viewer";
 import { PackageRailProvider, SearchRailProvider } from "@/lib/rail-context";
 
@@ -41,7 +42,7 @@ export async function generateMetadata({
     const version = parseVersionSegment(ver);
     if (version === null) return {};
     const cookie = (await headers()).get("cookie") ?? undefined;
-    const info = await getBySlug(slug, version, cookie);
+    const info = await getBySlugOnce(slug, version, cookie);
     return { title: info.title };
   } catch {
     return {};
@@ -65,9 +66,12 @@ export default async function BySlugVersion({
     redirect(`/s/${slug}${viewQuery(sp)}`);
   }
 
+  // Independent lookups start together; only `info` decides a redirect.
+  const latestP = getBySlugOnce(slug, undefined, cookie).catch(() => null);
+  const meP = getMe(cookie).catch(() => ({ email: "", name: "", is_admin: false }));
   let info;
   try {
-    info = await getBySlug(slug, version, cookie);
+    info = await getBySlugOnce(slug, version, cookie);
   } catch (e) {
     // Version doesn't exist (server returned 404) — fall back to latest.
     if (e instanceof ArtiError && e.status === 404) {
@@ -75,8 +79,7 @@ export default async function BySlugVersion({
     }
     throw e;
   }
-  const latest = await getBySlug(slug, undefined, cookie).catch(() => null);
-  const me = await getMe(cookie).catch(() => ({ email: "", name: "", is_admin: false }));
+  const [latest, me] = await Promise.all([latestP, meP]);
   const staleBanner =
     latest !== null &&
     info.version !== null &&
@@ -143,7 +146,7 @@ export default async function BySlugVersion({
         {staleBanner}
         <PackageRailProvider manifest={m} initialSelected={initialSelected}>
           <main className="min-h-screen bg-white pb-12">
-            <ArtifactViewer info={info} manifest={m} me={me} />
+            <ArtifactViewer info={info} manifest={m} me={me} openAccess={[sp.access].flat().includes("1")} />
           </main>
         </PackageRailProvider>
       </>
@@ -159,7 +162,7 @@ export default async function BySlugVersion({
       {staleBanner}
       <SearchRailProvider>
         <main className="min-h-screen bg-white pb-12">
-          <ArtifactViewer info={info} body={body} fullHref={`?v=full`} me={me} />
+          <ArtifactViewer info={info} body={body} fullHref={`?v=full`} me={me} openAccess={[sp.access].flat().includes("1")} />
         </main>
       </SearchRailProvider>
     </>

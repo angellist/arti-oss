@@ -13,10 +13,11 @@ import (
 
 const getAPIKeyByHash = `-- name: GetAPIKeyByHash :one
 SELECT id, key_hash, key_prefix, owner_email, name, scopes, created_at, expires_at, last_used_at, revoked_at, minted_by FROM api_keys
-WHERE key_hash = $1 AND revoked_at IS NULL AND expires_at > now()
+WHERE key_hash = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())
 `
 
-// Active only: not revoked, not expired. Runs on every key-authed request.
+// Active only: not revoked, not expired. A NULL expires_at never expires.
+// Runs on every key-authed request.
 func (q *Queries) GetAPIKeyByHash(ctx context.Context, keyHash []byte) (ApiKey, error) {
 	row := q.db.QueryRow(ctx, getAPIKeyByHash, keyHash)
 	var i ApiKey

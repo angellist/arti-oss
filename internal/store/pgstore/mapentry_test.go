@@ -42,7 +42,7 @@ func seedMap(t *testing.T, st *pgstore.Store, ctx context.Context, slug string) 
 
 func put(t *testing.T, st *pgstore.Store, ctx context.Context, slug string, mapID pgtype.UUID, w ...pgstore.MapEntryWrite) []pgstore.MapWriteResult {
 	t.Helper()
-	res, err := st.MapPut(ctx, slug, mapID, w, "alice@example.com", nil)
+	res, _, err := st.MapPut(ctx, slug, mapID, w, "alice@example.com", nil)
 	if err != nil {
 		t.Fatalf("MapPut: %v", err)
 	}
@@ -140,7 +140,7 @@ func TestMap_ConcurrentClaimsExactlyOneWinner(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			res, err := st.MapPut(ctx, slug, mid, []pgstore.MapEntryWrite{{
+			res, _, err := st.MapPut(ctx, slug, mid, []pgstore.MapEntryWrite{{
 				Key: "claim", Value: val(fmt.Sprintf(`"writer-%d"`, i)), IfAbsent: true,
 			}}, "alice@example.com", nil)
 			if err != nil {
@@ -170,7 +170,7 @@ func TestMap_ValueOverLimitRejected(t *testing.T) {
 	mid := seedMap(t, st, ctx, slug)
 
 	big := val(`"` + strings.Repeat("x", pgstore.MapMaxValueBytes) + `"`)
-	_, err := st.MapPut(ctx, slug, mid, []pgstore.MapEntryWrite{{Key: "big", Value: big}}, "alice@example.com", nil)
+	_, _, err := st.MapPut(ctx, slug, mid, []pgstore.MapEntryWrite{{Key: "big", Value: big}}, "alice@example.com", nil)
 	if err == nil {
 		t.Fatal("an over-size value must be rejected")
 	}
@@ -244,7 +244,7 @@ func TestMap_IllegalKeysRejected(t *testing.T) {
 	mid := seedMap(t, st, ctx, slug)
 
 	for _, bad := range []string{"a/b", "", strings.Repeat("k", pgstore.MapMaxKeyLen+1), "sp ace", "wild*"} {
-		if _, err := st.MapPut(ctx, slug, mid, []pgstore.MapEntryWrite{{Key: bad, Value: val(`1`)}}, "alice@example.com", nil); err == nil {
+		if _, _, err := st.MapPut(ctx, slug, mid, []pgstore.MapEntryWrite{{Key: bad, Value: val(`1`)}}, "alice@example.com", nil); err == nil {
 			t.Fatalf("key %q should have been rejected", bad)
 		}
 	}
@@ -354,7 +354,7 @@ func TestMap_BadEntryRejectsWholeBatch(t *testing.T) {
 	mid := seedMap(t, st, ctx, slug)
 
 	rev := int64(1)
-	_, err := st.MapPut(ctx, slug, mid, []pgstore.MapEntryWrite{
+	_, _, err := st.MapPut(ctx, slug, mid, []pgstore.MapEntryWrite{
 		{Key: "good", Value: val(`1`)},
 		{Key: "alsobad", Value: val(`1`), IfAbsent: true, IfRev: &rev},
 	}, "alice@example.com", nil)
@@ -622,7 +622,7 @@ func TestMap_PerSlugCapsRollTheBatchBack(t *testing.T) {
 	}
 
 	big := val(`"` + strings.Repeat("z", 60*1024) + `"`)
-	_, err = st.MapPut(ctx, slug, mid, []pgstore.MapEntryWrite{
+	_, _, err = st.MapPut(ctx, slug, mid, []pgstore.MapEntryWrite{
 		{Key: "over:1", Value: big}, {Key: "over:2", Value: big},
 		{Key: "over:3", Value: big}, {Key: "over:4", Value: big},
 	}, "alice@example.com", nil)
@@ -655,7 +655,7 @@ func TestMap_PerSlugCapsRollTheBatchBack(t *testing.T) {
 	t.Cleanup(func() {
 		_, _ = pool.Exec(context.Background(), `DELETE FROM artifact_map_entry WHERE map_id = $1`, mid2)
 	})
-	_, err = st.MapPut(ctx, slug2, mid2, []pgstore.MapEntryWrite{
+	_, _, err = st.MapPut(ctx, slug2, mid2, []pgstore.MapEntryWrite{
 		{Key: "extra:1", Value: val(`1`)}, {Key: "extra:2", Value: val(`1`)},
 		{Key: "extra:3", Value: val(`1`)},
 	}, "alice@example.com", nil)
@@ -675,10 +675,20 @@ func TestMap_PerSlugCapsRollTheBatchBack(t *testing.T) {
 
 	// A batch that lands exactly ON the ceiling is allowed — the cap is a
 	// maximum, not a threshold to stop short of.
-	if _, err := st.MapPut(ctx, slug2, mid2, []pgstore.MapEntryWrite{
+	_, landed, err := st.MapPut(ctx, slug2, mid2, []pgstore.MapEntryWrite{
 		{Key: "extra:1", Value: val(`1`)}, {Key: "extra:2", Value: val(`1`)},
-	}, "alice@example.com", nil); err != nil {
+	}, "alice@example.com", nil)
+	if err != nil {
 		t.Fatalf("a batch landing exactly on the key cap must be allowed: %v", err)
+	}
+	// The stats MapPut returns are the ones its limit check measured, so they
+	// must match a fresh read of what the commit left.
+	fresh, err := st.MapStats(ctx, mid2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if landed != fresh || landed.Keys != pgstore.MapMaxKeysPerSlug {
+		t.Fatalf("MapPut reported %+v; the committed map holds %+v (cap %d keys)", landed, fresh, pgstore.MapMaxKeysPerSlug)
 	}
 }
 
@@ -878,7 +888,7 @@ func TestMap_WritesReverifyAuthorizationInsideTheTransaction(t *testing.T) {
 		return refuse
 	}
 
-	if _, err := st.MapPut(ctx, slug, mid, []pgstore.MapEntryWrite{
+	if _, _, err := st.MapPut(ctx, slug, mid, []pgstore.MapEntryWrite{
 		{Key: "sneaked", Value: val(`1`)},
 	}, "mallory@example.com", check); !errors.Is(err, refuse) {
 		t.Fatalf("a refused put must surface the hook's error, got %v", err)

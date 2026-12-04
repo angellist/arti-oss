@@ -181,6 +181,31 @@ func TestReadEntry_Missing(t *testing.T) {
 	}
 }
 
+func TestManifestHasEntry(t *testing.T) {
+	m, err := pkgzip.BuildManifest(makeZip(t, map[string]string{
+		"index.html": "root", "guide.html": "guide", "docs/index.html": "docs", "exact": "exact",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"", "/", "index.html", "/index.html", "guide", "docs/", "docs", "exact"} {
+		if !m.HasEntry(path) {
+			t.Errorf("HasEntry(%q) = false", path)
+		}
+	}
+	for _, path := range []string{"arti-app.json", "Guide", "missing/"} {
+		if m.HasEntry(path) {
+			t.Errorf("HasEntry(%q) = true", path)
+		}
+	}
+	if (pkgzip.Manifest{}).HasEntry("") {
+		t.Error("empty manifest has root entry")
+	}
+	if (pkgzip.Manifest{Entries: []pkgzip.Entry{{Path: "__MACOSX/index.html"}}}).HasEntry("__MACOSX/") {
+		t.Error("junk entry resolved")
+	}
+}
+
 // Static-site exports (Next.js `next export`, Vercel/Netlify hosting)
 // link to clean, extensionless URLs — `href="/wallet-ia-v1"` — while
 // writing the actual file as `wallet-ia-v1.html`. Without clean-URL

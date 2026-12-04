@@ -1,10 +1,11 @@
 "use client";
 
+import { BOOKMARKS_CHANGED, bookmarkCatalogCache } from "@/lib/catalog-cache";
 import { useCallback, useEffect, useRef, useState, type FormEvent, type PointerEvent as ReactPointerEvent } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import type { ArtifactInfo, Me } from "@/lib/types";
-import { archiveArtifact, type Bookmarks, hasPerm, sameEmail, setBookmark, unarchiveArtifact, type SortDir, type SortField } from "@/lib/arti";
+import { archiveArtifact, type Bookmarks, hasPerm, listArtifacts, type ListParams, sameEmail, setBookmark, unarchiveArtifact, type SortDir, type SortField } from "@/lib/arti";
 import { ALL_VERSIONS_KEY, SEARCH_OPEN_KEY, SHOW_ARCHIVED_KEY, catalogView, rowSetKey } from "@/lib/catalog";
 import { useSearchBarOpen, useSetSearchBarOpen } from "@/lib/rail-context";
 import {
@@ -63,20 +64,39 @@ export function headerShadow(dropBefore: boolean, dropAfter: boolean): string {
   return layers.join(", ");
 }
 
+// The count ignores paging and sort, so changing either keeps the fetched total.
+function countKeyFor(params: ListParams): string {
+  const filters: ListParams = { ...params };
+  delete filters.limit;
+  delete filters.offset;
+  delete filters.order_by;
+  delete filters.order_dir;
+  delete filters.total;
+  return JSON.stringify(filters);
+}
+
 export default function CatalogTable({
   rows,
   total,
+  hasMore = false,
+  countParams,
   page,
   me,
   initialColumns,
+  loading = false,
 }: {
   rows: ArtifactInfo[];
+  // Negative when the page was listed with total=skip; countParams then
+  // fetches the count after paint, and hasMore drives paging until it lands.
   total: number;
+  hasMore?: boolean;
+  countParams?: ListParams;
   page: number; // 1-indexed
   me?: Me | null;
   // Parsed from the arti_cols cookie during SSR so the first paint already has
   // the user's layout — see lib/columns.
   initialColumns?: ColumnPrefs;
+  loading?: boolean;
 }) {
   const router = useRouter();
   const sp = useSearchParams();
@@ -90,7 +110,31 @@ export default function CatalogTable({
     setPrefs(next);
     writeColumnCookie(next);
   }, []);
+  const countKey = total < 0 && countParams ? countKeyFor(countParams) : "";
+  const [fetchedTotal, setFetchedTotal] = useState<{ key: string; total: number } | null>(null);
+  // Bumped after an archive or unarchive so the total is re-counted; the old one shows until then.
+  const [countGen, setCountGen] = useState(0);
+  useEffect(() => {
+    const changed = () => setCountGen((value) => value + 1);
+    window.addEventListener(BOOKMARKS_CHANGED, changed);
+    return () => window.removeEventListener(BOOKMARKS_CHANGED, changed);
+  }, []);
+  useEffect(() => {
+    if (!countKey) return;
+    let live = true;
+    const controller = new AbortController();
+    listArtifacts({ ...(JSON.parse(countKey) as ListParams), total: "only" }, undefined, controller.signal)
+      .then((r) => {
+        if (live) setFetchedTotal({ key: countKey, total: r.total });
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+      controller.abort();
+    };
+  }, [countKey, countGen]);
   const [menuAt, setMenuAt] = useState<{ x: number; y: number } | null>(null);
+  const columnsButtonRef = useRef<HTMLButtonElement>(null);
   const [dragKey, setDragKey] = useState<ColumnKey | null>(null);
   const [dropAt, setDropAt] = useState<{ key: ColumnKey; side: "before" | "after" } | null>(null);
   const colEls = useRef(new Map<ColumnKey, HTMLTableColElement | null>());
@@ -173,6 +217,8 @@ export default function CatalogTable({
       } else {
         await archiveArtifact(row.artifact_id);
       }
+      setCountGen((g) => g + 1);
+      bookmarkCatalogCache.invalidateAll();
       router.refresh();
     } catch (e) {
       setActionErr(e instanceof Error ? e.message : String(e));
@@ -568,9 +614,12 @@ export default function CatalogTable({
     return null;
   }
 
-  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-  const from = total === 0 ? 0 : (page - 1) * PAGE_SIZE + 1;
-  const to = Math.min(total, from + rows.length - 1);
+  const knownTotal = total >= 0 ? total : fetchedTotal?.key === countKey ? fetchedTotal.total : null;
+  const empty = rows.length === 0 && page === 1;
+  const from = empty ? 0 : (page - 1) * PAGE_SIZE + 1;
+  const to = from + rows.length - 1;
+  const totalPages =
+    knownTotal !== null ? Math.max(1, Math.ceil(knownTotal / PAGE_SIZE)) : hasMore ? page + 1 : page;
   // Body columns = the visible ones, plus the drill-in actions cell, plus the
   // trailing ⋮ cell.
   const bodyColSpan = 1 + cols.length + (drilledIntoSlug ? 1 : 0) + 1;
@@ -598,7 +647,7 @@ export default function CatalogTable({
     MENU_COL_WIDTH;
 
   return (
-    // A column that fills the page shell (app/page.tsx gives it a definite
+    // A column that fills the page shell (app/(catalog)/page.tsx gives it a definite
     // height): fixed chrome above and below, one scrolling region between.
     // min-h-0 is load-bearing — a flex child's default min-height:auto would
     // let the table push the column taller than the viewport and nothing
@@ -740,7 +789,7 @@ export default function CatalogTable({
               }
             />
           ))}
-          {rows.length === 0 ? (
+          {rows.length === 0 && !loading ? (
             <p className="px-4 py-12 text-center text-neutral-400">no artifacts</p>
           ) : null}
         </div>
@@ -877,9 +926,16 @@ export default function CatalogTable({
               >
                 <button
                   type="button"
+                  ref={columnsButtonRef}
                   aria-label="choose columns"
+                  aria-haspopup="menu"
+                  aria-expanded={menuOpen}
                   title="choose columns (or right-click any header)"
                   onClick={(e) => {
+                    if (menuAt) {
+                      setMenuAt(null);
+                      return;
+                    }
                     const r = e.currentTarget.getBoundingClientRect();
                     setMenuAt({ x: r.right - 4, y: r.bottom + 4 });
                   }}
@@ -960,7 +1016,7 @@ export default function CatalogTable({
                 </tr>
               );
             })}
-            {rows.length === 0 ? (
+            {rows.length === 0 && !loading ? (
               <tr>
                 <td colSpan={bodyColSpan} className="px-6 py-12 text-center text-neutral-400">
                   no artifacts
@@ -983,22 +1039,27 @@ export default function CatalogTable({
             setMenuAt(null);
           }}
           onClose={() => setMenuAt(null)}
+          triggerRef={columnsButtonRef}
         />
       ) : null}
 
       <nav className="flex shrink-0 items-center justify-between border-t border-neutral-200 bg-white px-4 py-2 text-[11px] text-neutral-500 sm:px-6">
         <span>
-          {total === 0 ? (
+          {loading ? null : empty ? (
             "no artifacts"
           ) : (
             <>
               showing <span className="font-medium text-neutral-700">{from}</span>–
-              <span className="font-medium text-neutral-700">{to}</span> of{" "}
-              <span className="font-medium text-neutral-700">{total}</span>
+              <span className="font-medium text-neutral-700">{to}</span>
+              {knownTotal !== null ? (
+                <>
+                  {" "}of <span className="font-medium text-neutral-700">{knownTotal}</span>
+                </>
+              ) : null}
             </>
           )}
         </span>
-        {totalPages > 1 ? (
+        {!loading && totalPages > 1 ? (
           <div className="flex items-center gap-1">
             <PageLink
               disabled={page <= 1}
@@ -1006,7 +1067,8 @@ export default function CatalogTable({
               label="← prev"
             />
             <span className="px-2 text-neutral-500">
-              page {page} of {totalPages}
+              page {page}
+              {knownTotal !== null ? <> of {totalPages}</> : null}
             </span>
             <PageLink
               disabled={page >= totalPages}
@@ -1055,7 +1117,8 @@ function Cell({
       return (
         <>
           <div className="flex items-start gap-2">
-            <Link href={artifactHref(a)} className="group text-[15px] font-medium text-blue-700">
+            {/* No prefetch: each visible row would run the doc route's metadata fetch on load. */}
+            <Link href={artifactHref(a)} prefetch={false} className="group text-[15px] font-medium text-blue-700">
               {a.highlights?.title?.[0] ? (
                 // OpenSearch already returns a highlighted title fragment;
                 // render it so matched terms are marked in the title, not just
@@ -1252,7 +1315,7 @@ function ArtifactCard({
           per-cell dimming). */}
       <div className={archived ? "opacity-50" : ""}>
         <div className="flex items-start gap-2">
-          <Link href={artifactHref(a)} className="text-[15px] font-medium leading-snug text-blue-700">
+          <Link href={artifactHref(a)} prefetch={false} className="text-[15px] font-medium leading-snug text-blue-700">
             {a.highlights?.title?.[0] ? (
               <span dangerouslySetInnerHTML={{ __html: sanitizeHighlight(a.highlights.title[0]) }} />
             ) : (

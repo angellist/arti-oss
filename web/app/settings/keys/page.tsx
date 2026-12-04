@@ -187,7 +187,9 @@ function KeyRow({
         {k.scopes.map(scopeLabel).join(", ")}
       </td>
       <td className="py-2 px-3 text-[12px] text-neutral-600"><DateCell s={k.created_at} /></td>
-      <td className="py-2 px-3 text-[12px] text-neutral-600"><DateCell s={k.expires_at} /></td>
+      <td className="py-2 px-3 text-[12px] text-neutral-600">
+        {k.expires_at === null ? "Never" : <DateCell s={k.expires_at} />}
+      </td>
       <td className="py-2 px-3 text-[12px] text-neutral-600"><DateCell s={k.last_used_at} /></td>
       <td className="py-2 px-3 text-[12px]">
         <SourcesCell sources={sources} expanded={expanded} onToggle={() => setExpanded(!expanded)} />
@@ -400,14 +402,17 @@ const confirmDelayMs = 600;
 // NewKeyDialog collects the key settings, generates the key, then shows the
 // one-time plaintext. Closing after generation needs a second click to confirm.
 function NewKeyDialog({
+  allowNever,
   onGenerate,
   onClose,
 }: {
-  onGenerate: (name: string, ttlDays: number) => Promise<CreatedApiKey>;
+  // The server refuses a never-expiring key without MANAGE_API_KEYS.
+  allowNever: boolean;
+  onGenerate: (name: string, ttlDays: number | "never") => Promise<CreatedApiKey>;
   onClose: () => void;
 }) {
   const [name, setName] = useState("");
-  const [ttlDays, setTtlDays] = useState(90);
+  const [ttlDays, setTtlDays] = useState<number | "never">(90);
   const [generating, setGenerating] = useState(false);
   const [err, setErr] = useState("");
   const [created, setCreated] = useState<CreatedApiKey | null>(null);
@@ -524,7 +529,7 @@ function NewKeyDialog({
               <select
                 id="key-ttl"
                 value={ttlDays}
-                onChange={(e) => setTtlDays(Number(e.target.value))}
+                onChange={(e) => setTtlDays(e.target.value === "never" ? "never" : Number(e.target.value))}
                 disabled={generating}
                 className="w-40 rounded border border-neutral-300 px-2 py-1 text-[12px] focus:border-blue-400 focus:outline-none"
               >
@@ -532,7 +537,13 @@ function NewKeyDialog({
                 <option value={90}>90 days</option>
                 <option value={180}>180 days</option>
                 <option value={365}>365 days</option>
+                {allowNever && <option value="never">Never</option>}
               </select>
+              {ttlDays === "never" && (
+                <p className="text-[11px] text-neutral-500">
+                  This key stays valid until someone revokes it.
+                </p>
+              )}
             </div>
             {err && <p className="mt-2 text-[12px] text-red-600">{err}</p>}
             <div className="mt-4 flex justify-end gap-2">
@@ -674,7 +685,7 @@ export default function ApiKeysPage() {
     if (t === "all") await loadAll();
   };
 
-  const generateKey = async (name: string, ttlDays: number) => {
+  const generateKey = async (name: string, ttlDays: number | "never") => {
     const created = await createApiKey(name, ["upload"], ttlDays);
     void load(); // refresh the list
     if (showAll) void loadAll(); // keep the admin all-keys panel in sync
@@ -722,6 +733,7 @@ export default function ApiKeysPage() {
     <div>
       {creating && (
         <NewKeyDialog
+          allowNever={isAdmin}
           onGenerate={generateKey}
           onClose={() => {
             setCreating(false);

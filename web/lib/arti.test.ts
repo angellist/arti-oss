@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { ArtiError, buildListQS, fetchContent, getDenialBySlug, shouldGzipUpload, createArtifact } from "./arti";
+import { ArtiError, buildListQS, fetchContent, getDenialBySlug, getMeShared, shouldGzipUpload, createArtifact } from "./arti";
 
 describe("buildListQS all_versions", () => {
   it("sets all_versions=true when requested", () => {
@@ -243,5 +243,27 @@ describe("getDenialBySlug", () => {
       vi.fn(async () => new Response(JSON.stringify({ detail: "not found", code: "not-found" }), { status: 404 })),
     );
     await expect(getDenialBySlug("whatever")).rejects.toBeInstanceOf(ArtiError);
+  });
+});
+
+describe("getMeShared", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("shares one request between callers and retries after a failure", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response("", { status: 500, statusText: "boom" }))
+      .mockResolvedValue(new Response(JSON.stringify({ email: "a@example.com" }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const [a, b] = await Promise.allSettled([getMeShared(), getMeShared()]);
+    expect(a.status).toBe("rejected");
+    expect(b.status).toBe("rejected");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const [c, d] = await Promise.all([getMeShared(), getMeShared()]);
+    expect(c.email).toBe("a@example.com");
+    expect(d).toBe(c);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });

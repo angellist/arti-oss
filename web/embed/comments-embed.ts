@@ -5,6 +5,7 @@
 // can't send the session cookie).
 import { mountCommentsOverlay, type CommentsApi } from "../lib/commentsOverlay";
 import { connectParentDictation } from "../lib/dictationBridge";
+import { copyPermalinkViaParent } from "../lib/framePermalink";
 import type { ThreadDTO } from "../lib/arti";
 
 type CommentWriteResponse = { thread: ThreadDTO; mentions_sent?: string[]; mentions_unreachable?: string[] };
@@ -57,6 +58,7 @@ if (cfg && cfg.artifactId && cfg.token) {
       allowPin: true, // it's an HTML page → pins allowed
       api,
       dictation: cfg.dictation ? connectParentDictation() : undefined,
+      copyLink: window.parent !== window ? copyPermalinkViaParent : undefined,
     });
 
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);

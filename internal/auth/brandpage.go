@@ -99,9 +99,12 @@ func (p brandPage) CodeLabel() string {
 	return p.Label
 }
 
-func (p brandPage) render(w http.ResponseWriter) {
+func (p brandPage) render(w http.ResponseWriter) { p.renderStatus(w, http.StatusOK) }
+
+func (p brandPage) renderStatus(w http.ResponseWriter, status int) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
 	// The template is parsed at init and every field is escaped by
 	// html/template, so an execute error here is not reachable in practice.
 	_ = brandTmpl.Execute(w, brandPageData{brandPage: p, Logo: template.URL(brandLogoURI), Font: template.URL(brandFontURI)})

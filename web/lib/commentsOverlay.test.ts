@@ -185,6 +185,41 @@ describe("comments overlay reflow", () => {
     dispose();
   });
 
+  it("opens the comment named by the ?comment= param when the page's hash belongs to the document", async () => {
+    vi.stubGlobal("ResizeObserver", TestResizeObserver);
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      callback(0);
+      return 0;
+    });
+    HTMLElement.prototype.scrollIntoView = vi.fn();
+    window.history.replaceState(null, "", "/?ctx=fullpage&comment=text-thread-comment#slide=3");
+    const doc = document.createElement("article");
+    doc.dataset.artiDoc = "";
+    doc.innerHTML = "<p>Below diagram</p>";
+    document.body.append(doc);
+
+    const dispose = mountCommentsOverlay({
+      container: doc,
+      artifactId: "artifact",
+      me: { email: "test@example.com", name: "Test", is_admin: false },
+      allowPin: true,
+      api: {
+        list: async () => ({ threads: [thread({ type: "text", quote: "Below diagram" }, "text-thread")] }),
+        create: vi.fn(),
+        reply: vi.fn(),
+        resolve: vi.fn(),
+        reopen: vi.fn(),
+        del: vi.fn(),
+        edit: vi.fn(),
+      },
+    });
+    await vi.waitFor(() =>
+      expect(document.querySelector("[data-tid='text-thread']")?.classList.contains("ac-active")).toBe(true),
+    );
+    dispose();
+    window.history.replaceState(null, "", "/");
+  });
+
   it("cycles a text card lean → full → icon → lean when its body is clicked", async () => {
     vi.stubGlobal("ResizeObserver", TestResizeObserver);
     vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {

@@ -30,9 +30,9 @@ artifacts, nothing else.
 |---|---|---|---|---|
 | `arti_session` cookie | Humans in the web app | Automatic after SSO login | 7 days | Full |
 | CLI login | A person at a terminal | `arti login` (browser PKCE) | 7-day access, 90-day refresh | Full |
-| **API key** | A service/script you own | Self-serve, **in the web app only** — [Settings → API Keys](#api-keys-self-serve) | Up to 365 days (default 90); no auto-refresh | **Upload only** |
+| **API key** | A service/script you own | Self-serve, **in the web app only** — [Settings → API Keys](#api-keys-self-serve) | Up to 365 days (default 90); no auto-refresh. Admins with `MANAGE_API_KEYS` can also pick **Never** | **Upload only** |
 | **Device flow** | A headless agent needing a human to vouch | [RFC 8628 device flow](../recipes/agent.md) — human approves once | 24-hour access (+30-day refresh for a standing agent) | **Upload only** |
-| **Service key** | A service principal (a non-person identity an admin added) | An admin with `MANAGE_API_KEYS` mints it from a browser session with [`POST /api/admin/service-keys`](../reference/rest-api.md#post-apiadminservice-keys); no Settings page covers it | Up to 365 days (default 90) | Full, as that principal — including `/mcp` |
+| **Service key** | A service principal (a non-person identity an admin added) | An admin with `MANAGE_API_KEYS` mints it from a browser session with [`POST /api/admin/service-keys`](../reference/rest-api.md#post-apiadminservice-keys); no Settings page covers it | Up to 365 days (default 90), or never with `never_expires` | Full, as that principal — including `/mcp` |
 | Service secret | Service-to-service backends | Operator sets `ARTI_SERVICE_SECRET`; send `X-Arti-Service-Secret` | Static | Service principal |
 
 Both upload-scoped credentials run through the **same** default-deny guard
@@ -78,7 +78,7 @@ Revoke and mint a new one.
 Go to **Settings → API Keys** (`/settings/keys` — the tab is available to
 everyone) and click **Create key**. Give the key a **name** (e.g. `ci-upload`); the
 access is fixed at **Read + Upload**. Pick an expiry (30 / 90 / 180 / 365 days;
-default 90) and click **Generate**. The full key is revealed once in the same dialog —
+default 90; holders of `MANAGE_API_KEYS` also see **Never**, a key valid until revoked) and click **Generate**. The full key is revealed once in the same dialog —
 copy it immediately; closing the dialog asks you to confirm that you have. The list
 shows each key's prefix, created/expiry dates, last-used time, and status (Active /
 Expired / Revoked), with a Revoke button. Holders of `MANAGE_API_KEYS` also get an

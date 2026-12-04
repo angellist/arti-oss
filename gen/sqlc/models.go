@@ -10,6 +10,15 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+type AccessRequest struct {
+	Email       string
+	Name        string
+	Status      string
+	RequestedAt pgtype.Timestamptz
+	DecidedBy   *string
+	DecidedAt   pgtype.Timestamptz
+}
+
 type ApiKey struct {
 	ID         pgtype.UUID
 	KeyHash    []byte
@@ -22,6 +31,13 @@ type ApiKey struct {
 	LastUsedAt pgtype.Timestamptz
 	RevokedAt  pgtype.Timestamptz
 	MintedBy   *string
+}
+
+type AppConsent struct {
+	Email     string
+	Subject   string
+	ExpiresAt pgtype.Timestamptz
+	CreatedAt pgtype.Timestamptz
 }
 
 type AppMcpServer struct {
@@ -72,6 +88,7 @@ type Artifact struct {
 	WrittenViaName  *string
 	MapID           pgtype.UUID
 	AssertedBy      *string
+	WriteOrigin     json.RawMessage
 }
 
 type ArtifactBlock struct {

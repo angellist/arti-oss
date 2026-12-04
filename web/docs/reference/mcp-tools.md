@@ -77,6 +77,7 @@ Create (or version) an artifact.
 | `allow_type_change` | boolean | no | permit a version that changes `artifact_type` or the base of `content_type` (409 `type-change` without it) |
 | `allowed_access` | string[] | no | glob-on-email; `["*"]` any reader, `[]` creator-only |
 | `allowed_write` | string[] | no | subset of readers allowed to write; omit = writers follow readers (a skill is owner-only), `[]` = creator-only writes |
+| `write_origin` | object | no | what produced this write — `{harness, env, agent, session, turn, run, trigger, client}`, unknown keys are dropped and marked truncated. Declared and unverified; see [Write provenance](../architecture/write-provenance.md). The `X-Arti-Write-Origin` header does the same for a whole connection; header keys win |
 
 **Returns:** `ArtifactInfo` (see [REST API](rest-api.md#artifactinfo)).
 
@@ -109,6 +110,7 @@ caches the response 24h per `(key, creator)` and replays it.
 | `content_type` | string | no | required on auto-create |
 | `scopes` / `labels` / `allowed_access` | string[] | no | nil → inherit from prior |
 | `allowed_write` | string[] | no | subset of readers allowed to write; nil → inherit / writers follow readers (a skill is owner-only), `[]` → creator-only writes |
+| `write_origin` | object | no | what produced THIS append; see `add_artifact` |
 
 **Returns:** `{ "artifact": ArtifactInfo, "idempotent_replay": boolean }`.
 
@@ -188,12 +190,14 @@ List artifacts (filterable). All params optional.
 |---|---|---|
 | `type` | string | artifact type, or a pseudo-type (`MARKDOWN`, `HTML`, `DIAGRAM`, `JSON`, `PDF`, `IMAGE`) that matches a content-type family |
 | `creator` | string | creator email; exact, or a `*` glob |
+| `access` | string | email that is the creator or a literal entry in `allowed_access` or `allowed_write`; case-insensitive, no glob |
 | `scope` | string | filter by scope |
 | `labels` | string[] | filter by labels (all must match) |
 | `limit` / `offset` | integer | pagination; `limit` defaults to 50, and a value over 500 is clamped to 500 |
 | `order_by` | string | `created` (default) \| `title` \| `type` \| `slug` \| `version` \| `creator` \| `scope` |
 | `order_dir` | string | `desc` (default) \| `asc` |
 | `include_archived` | boolean | non-admins still see only their own archived |
+| `harness` / `session` / `agent` | string | filter by DECLARED [write origin](../architecture/write-provenance.md); `*` globs allowed. `session` is how you get from one document to everything else that agent run wrote |
 
 **Returns:** `{ "artifacts": ArtifactInfo[], "total": int }`. Each `ArtifactInfo`
 carries `size_bytes`, so you can gauge document sizes straight from the listing.
@@ -206,7 +210,7 @@ three is an error.
 
 | Param | Type | Required |
 |---|---|---|
-| `q` | string | no |
+| `q` | string | no — free text plus field tokens: `label:`, `creator:`, `scope:`, `type:`, `via:`, and `harness:` / `session:` / `agent:` for the declared write origin |
 | `scope` | string | no |
 | `labels` | string[] | no |
 | `limit` / `offset` | integer | no |
@@ -217,13 +221,18 @@ three is an error.
 
 ### `list_artifact_versions`
 
-List every non-deleted version of a slug.
+List accessible non-deleted versions of a slug, newest first.
 
 | Param | Type | Required |
 |---|---|---|
 | `slug` | string | yes |
 
-**Returns:** `{ "versions": ArtifactInfo[] }`.
+Optional `limit` is an integer from 1 to 500 (default 50).
+Optional `before_version` returns versions strictly below that integer.
+
+**Returns:** `{ "versions": ArtifactInfo[], "next_before_version"?: integer }`.
+Pass the returned cursor as `before_version` to fetch the next page. The cursor
+is omitted when no more versions remain. Rows contain metadata, not content.
 
 ### `archive_artifact`
 

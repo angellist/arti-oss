@@ -46,7 +46,7 @@ func TestShareMint_NewOwnerCanMintAfterATransfer(t *testing.T) {
 		t.Fatalf("owner minting before the transfer: %v", err)
 	}
 
-	if _, err := svc.TransferOwner(ctx, slug, bob, alice, false); err != nil {
+	if _, err := svc.TransferOwner(ctx, slug, bob, alice, false, true); err != nil {
 		t.Fatalf("transfer: %v", err)
 	}
 
@@ -90,7 +90,7 @@ func TestShareMint_ReclaimAfterTransferStaysRefused(t *testing.T) {
 	}, alice); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	if _, err := svc.TransferOwner(ctx, slug, bob, alice, false); err != nil {
+	if _, err := svc.TransferOwner(ctx, slug, bob, alice, false, true); err != nil {
 		t.Fatalf("transfer: %v", err)
 	}
 	if _, err := svc.ArchiveBySlug(ctx, slug); err != nil {

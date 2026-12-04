@@ -31,9 +31,34 @@ components:
         created_at:    { type: string, format: date-time }
         modified_at:   { type: string, format: date-time }
         deleted_at:    { type: string, format: date-time, nullable: true }
+        session_url: { type: string, readOnly: true, description: "Derived from server configuration" }
+        write_origin:  { $ref: '#/components/schemas/WriteOrigin' }
         url:           { type: string }
         view_count:    { type: integer, format: int64, nullable: true }
         view_count_30d: { type: integer, format: int64, nullable: true }
+    WriteOrigin:
+      type: object
+      additionalProperties: false
+      nullable: true
+      description: >
+        CLIENT-DECLARED provenance of the write that produced this version:
+        which harness, agent, session and turn. Unverified — the server cannot
+        check a caller's session id — so it is recorded and displayed as a
+        claim and never consulted by an access decision. Absent when the
+        writer declared nothing (a person in a browser) and on rows written
+        before the mechanism shipped; both mean "unknown". Declare it with the
+        X-Arti-Write-Origin request header, or with a write_origin object in
+        the create/append body (header keys win).
+      properties:
+        env: { type: string, enum: [prod, staging, dev] }
+        harness:   { type: string, description: 'software that ran the agent — sandbox, claude-code, cursor, cron' }
+        agent:     { type: string, description: 'agent identity within that harness' }
+        session:   { type: string, description: 'the run/conversation — the key that leads back to a transcript' }
+        turn:      { type: string, description: 'position within the session; a JSON number is accepted and stored as a string' }
+        run:      { type: string }
+        trigger:   { type: string, description: 'what started the session — slack, cron, github, api' }
+        client:    { type: string, description: 'writing program and version, e.g. arti-cli/1.4.2' }
+        truncated: { type: boolean, readOnly: true, description: 'set BY THE SERVER when the declaration did not fit the caps and was trimmed' }
     Error:
       type: object
       required: [detail, code]
@@ -54,6 +79,10 @@ paths:
         - { in: query, name: scope,            schema: { type: string } }
         - { in: query, name: label,            schema: { type: array, items: { type: string } }, explode: true }
         - { in: query, name: include_archived, schema: { type: boolean } }
+        - { in: query, name: total,            schema: { type: string, enum: [skip, only] }, description: "skip: no count (total is -1, has_more is set); only: count with no rows" }
+        - { in: query, name: harness,          schema: { type: string }, description: 'declared write origin; `*` glob allowed' }
+        - { in: query, name: session,          schema: { type: string }, description: 'declared write origin — everything one agent run wrote' }
+        - { in: query, name: agent,            schema: { type: string }, description: 'declared write origin; `*` glob allowed' }
       responses: { "200": { description: ok } }
     post:
       summary: Create / version an artifact
@@ -64,12 +93,32 @@ paths:
         WAF can't false-match its `<script>` rule and 403 the request.
       parameters:
         - { in: header, name: Content-Encoding, required: false, schema: { type: string, enum: [gzip] } }
+        - in: header
+          name: X-Arti-Write-Origin
+          required: false
+          description: >
+            Declared provenance for this write: comma-separated key=value
+            pairs (values percent-encoded), e.g.
+            `harness=sandbox, agent=coder, session=<uuid>, turn=7`. Recognized
+            keys: harness, env, agent, session, turn, run, trigger, client;
+            unknown keys are dropped and marked truncated. Unverified and never used for
+            access. Malformed or oversized declarations are trimmed, never
+            rejected — a bad header cannot fail a write.
+          schema: { type: string }
       responses: { "201": { description: created } }
   /api/artifacts/search:
     get:
       summary: Substring search
       parameters:
-        - { in: query, name: q, required: true, schema: { type: string } }
+        - in: query
+          name: q
+          required: true
+          description: >
+            Free text plus field tokens — `label:`, `creator:`, `scope:`,
+            `type:`, `content_type:`, `via:`, and the declared-origin tokens
+            `harness:`, `session:`, `agent:`.
+          schema: { type: string }
+        - { in: query, name: total, schema: { type: string, enum: [skip, only] }, description: "skip: no count (total is -1 unless the search ran on OpenSearch, has_more is set); only: count with no rows" }
       responses: { "200": { description: ok } }
   /api/artifacts/{id}:
     parameters:
@@ -113,7 +162,15 @@ paths:
   /api/artifacts/by-slug/{slug}/versions:
     parameters:
       - { in: path, name: slug, required: true, schema: { type: string } }
-    get: { summary: All versions, responses: { "200": { description: ok } } }
+    get:
+      summary: Accessible non-deleted versions, newest first
+      description: Omit limit for the full list. Responses contain versions and an optional next_before_version cursor when more rows remain.
+      parameters:
+        - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 500 } }
+        - { in: query, name: before_version, schema: { type: integer, format: int32 }, description: Return versions strictly below this version. }
+      responses:
+        "200": { description: Version metadata and optional next_before_version cursor }
+        "400": { description: Invalid limit or before_version }
   /api/artifacts/by-slug/{slug}/owner:
     parameters:
       - { in: path, name: slug, required: true, schema: { type: string } }

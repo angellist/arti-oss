@@ -312,11 +312,15 @@ func (s *Service) list(w http.ResponseWriter, r *http.Request) {
 // enforce access — callers must gate first (gateArtifact / ListForCaller).
 // When includeResolved is false, resolved threads are dropped.
 func (s *Service) fetchThreads(ctx context.Context, artifactID uuid.UUID, includeResolved bool) (ListResponse, error) {
-	threads, err := s.q.ListThreadsByArtifact(ctx, pgUUID(artifactID))
+	threads, err := s.q.ListThreadsByArtifact(ctx, sqlc.ListThreadsByArtifactParams{ArtifactID: pgUUID(artifactID), IncludeResolved: includeResolved})
 	if err != nil {
 		return ListResponse{}, err
 	}
-	cmts, err := s.q.ListCommentsByArtifact(ctx, pgUUID(artifactID))
+	threadIDs := make([]pgtype.UUID, 0, len(threads))
+	for _, t := range threads {
+		threadIDs = append(threadIDs, t.ThreadID)
+	}
+	cmts, err := s.q.ListCommentsByThreads(ctx, threadIDs)
 	if err != nil {
 		return ListResponse{}, err
 	}
@@ -328,9 +332,6 @@ func (s *Service) fetchThreads(ctx context.Context, artifactID uuid.UUID, includ
 	out := ListResponse{Threads: make([]Thread, 0, len(threads))}
 	for _, t := range threads {
 		th := toThread(t, byThread[uuidStr(t.ThreadID)])
-		if !includeResolved && th.Status == "resolved" {
-			continue
-		}
 		out.Threads = append(out.Threads, th)
 	}
 	return out, nil
@@ -523,7 +524,7 @@ func (s *Service) AddForCaller(ctx context.Context, artifactID uuid.UUID, caller
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext($1)::bigint)", artifactID.String()+":doc-thread"); err != nil {
 			return WriteResponse{}, err
 		}
-		threads, err := qtx.ListThreadsByArtifact(ctx, pgUUID(artifactID))
+		threads, err := qtx.ListThreadsByArtifact(ctx, sqlc.ListThreadsByArtifactParams{ArtifactID: pgUUID(artifactID), IncludeResolved: true})
 		if err != nil {
 			return WriteResponse{}, err
 		}
@@ -1017,7 +1018,7 @@ func (s *Service) artifactURL(a sqlc.Artifact) string {
 // the target thread's 1-based position. Returns 0 when the thread isn't an
 // open pin (e.g. it was just resolved — resolved pins aren't numbered).
 func (s *Service) pinNumber(ctx context.Context, artifactID, threadID uuid.UUID) int {
-	threads, err := s.q.ListThreadsByArtifact(ctx, pgUUID(artifactID)) // already ORDER BY created_at
+	threads, err := s.q.ListThreadsByArtifact(ctx, sqlc.ListThreadsByArtifactParams{ArtifactID: pgUUID(artifactID), IncludeResolved: false}) // already ORDER BY created_at
 	if err != nil {
 		return 0
 	}

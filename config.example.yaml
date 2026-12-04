@@ -65,3 +65,7 @@ search:
 apps:
   # Who may iframe served APP artifacts (CSP frame-ancestors source list).
   frame_ancestors: "'self'"
+
+# Optional derived session links; keys are harness or harness/env.
+write_origin:
+  session_url_templates: {}

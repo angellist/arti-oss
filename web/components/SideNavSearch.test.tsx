@@ -17,13 +17,12 @@ vi.mock("next/navigation", () => ({
 
 vi.mock("@/lib/arti", () => ({
   getAggregates: async () => ({ scope_types: [], scopes: [], labels: [], content_types: [] }),
-  getMe: async () => null,
+  getMeShared: async () => null,
   listApiKeys: async () => [],
 }));
 
-// Not under test, and both reach for context the rail doesn't provide here.
+// Not under test, and it reaches for context the rail doesn't provide here.
 vi.mock("./UploadButton", () => ({ default: () => null }));
-vi.mock("./NewMenu", () => ({ default: () => null }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

@@ -123,6 +123,14 @@ func (s *Store) HasAccount(email string) bool {
 	return has
 }
 
+// KnownUser reports whether email has a users row of any source.
+func (s *Store) KnownUser(ctx context.Context, email string) (bool, error) {
+	var ok bool
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM users WHERE lower(email) = $1)`,
+		strings.ToLower(strings.TrimSpace(email))).Scan(&ok)
+	return ok, err
+}
+
 // DeactivateUser is idempotent: deactivating an already-deactivated email
 // keeps the original attribution.
 func (s *Store) DeactivateUser(ctx context.Context, email, by string) error {

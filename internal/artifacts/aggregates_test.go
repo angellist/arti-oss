@@ -30,7 +30,7 @@ func unique(prefix string) string {
 	return prefix + "-" + hex.EncodeToString(b)
 }
 
-func newPool(t *testing.T) *pgxpool.Pool {
+func newPool(t testing.TB) *pgxpool.Pool {
 	t.Helper()
 	url := os.Getenv("ARTI_TEST_DATABASE_URL")
 	if url == "" {

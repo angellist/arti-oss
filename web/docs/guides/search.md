@@ -44,7 +44,7 @@ ANDed by default.
 
 This grammar, and matching on **content**, needs the optional OpenSearch layer
 (see [OpenSearch](../operations/opensearch.md)). Without it — and for any query
-that also uses `owner:`, `bookmarked:` or `via:`, or asks for an explicit sort —
+that also uses `owner:`, `access:`, `bookmarked:` or `via:`, or asks for an explicit sort —
 arti falls back to Postgres: each word must appear as a substring of the title,
 description, slug, creator or labels, and the body is not searched.
 
@@ -60,10 +60,14 @@ any with `-` to exclude.
 | `scope:` | a scope (the value may itself contain `:`) | `scope:topic:funds` |
 | `creator:` | the uploader's email | `creator:alice@example.com` |
 | `owner:` | the document owner's email (case-insensitive) — differs from `creator:` once ownership is transferred | `owner:alice@example.com` |
+| `access:` | the email is the creator or a literal entry in the read or write list (case-insensitive, no glob; not negatable) | `access:alice@example.com` |
 | `type:` | artifact type, or one of the rail's body-type families (`markdown`, `diagram`, `html`, `json`, `image`) | `type:TEXT` · `type:APP` · `type:MAP` · `type:markdown` |
 | `content_type:` | exact MIME content type | `content_type:text/markdown` |
 | `bookmarked:me` | documents you bookmarked | `bookmarked:me` |
 | `via:` | the credential that wrote it — globs allowed | `via:apikey:3f2a…` · `via:apikey:*` · `via:session` |
+| `session:` | the agent run that DECLARED the write — everything one session wrote | `session:55efa0b5-99e6-…` |
+| `harness:` | the harness that declared it — globs allowed | `harness:sandbox` · `harness:claude-*` |
+| `agent:` | the agent identity that declared it | `agent:coder` |
 | `-<filter>` | exclude (negate) — `label` / `scope` / `creator` / `type` / `content_type` | `-label:archived` |
 
 > Typing `slug:foo` is a **search** (it keeps the toggles and collapses to the

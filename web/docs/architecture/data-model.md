@@ -47,6 +47,10 @@ The shape that matters conceptually:
   `app:<artifact-uuid>`).
 - **`asserted_by`** — set when a service principal wrote the version on a
   person's behalf; `creator` is then that person.
+- **`write_origin`** — nullable JSONB holding what the writer *declared* produced
+  the version: harness, agent, session, turn. Unverified by construction and
+  never consulted for access; NULL means undeclared. See
+  [Write provenance](write-provenance.md).
 
 The storage invariants are enforced as CHECK constraints in the DB itself: exactly
 one of `inline_content` / `blob_ref` is set, a blob row must carry its hash and

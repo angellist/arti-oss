@@ -1,4 +1,5 @@
 import { ArtifactInfo, ArtifactListResponse, McpServer, McpServerApp, AggregatesResponse, BrowseAggregatesResponse, BrowseFacet, PackageManifest, ArtifactType, Block, BlockedDoc, BlockedDocDetail, Group, IdpGroup, Me, Role, RoleAssignment, RosterResponse, RosterUser, UserAccess, CredentialAudit, AuditCredentialKind, ApiKey, CreatedApiKey, CredentialUsage, NotificationSettings, DeploymentNotificationSwitch, ShareLink, MintedShare, ShareOpen, DenialInfo } from "./types";
+import { bookmarkCatalogCache } from "./catalog-cache";
 
 // hasPerm reports whether `me` holds an RBAC permission key. Prefer this over
 // the bare is_admin flag for capability gating so a non-ADMIN role carrying a
@@ -168,7 +169,14 @@ export async function getBookmarks(id: string): Promise<Bookmarks> {
 }
 
 export async function setBookmark(id: string, on: boolean): Promise<Bookmarks> {
-  return http<Bookmarks>(`/api/artifacts/${id}/bookmark`, { method: on ? "PUT" : "DELETE" });
+  const finish = bookmarkCatalogCache.beginBookmarkMutation(id);
+  let state: Bookmarks | undefined;
+  try {
+    state = await http<Bookmarks>(`/api/artifacts/${id}/bookmark`, { method: on ? "PUT" : "DELETE" });
+    return state;
+  } finally {
+    finish(state);
+  }
 }
 
 export interface ListParams {
@@ -188,6 +196,8 @@ export interface ListParams {
   q?: string;
   order_by?: SortField;
   order_dir?: SortDir;
+  // skip: rows without the count (total -1, has_more set); only: the count, no rows.
+  total?: "skip" | "only";
 }
 
 export function buildListQS(params: ListParams): URLSearchParams {
@@ -205,18 +215,20 @@ export function buildListQS(params: ListParams): URLSearchParams {
   if (params.q) qs.set("q", params.q);
   if (params.order_by) qs.set("order_by", params.order_by);
   if (params.order_dir) qs.set("order_dir", params.order_dir);
+  if (params.total) qs.set("total", params.total);
   return qs;
 }
 
 export async function listArtifacts(
   params: ListParams = {},
   cookie?: string,
+  signal?: AbortSignal,
 ): Promise<ArtifactListResponse> {
   const qs = buildListQS(params);
   // The server accepts substring search on /search; bare list on /api/artifacts.
   // Both honor every filter, but only /search runs the ILIKE.
   const path = params.q ? `/api/artifacts/search?${qs}` : `/api/artifacts?${qs}`;
-  return http<ArtifactListResponse>(path, undefined, cookie);
+  return http<ArtifactListResponse>(path, { signal }, cookie);
 }
 
 export async function getMeta(id: string, cookie?: string) {
@@ -339,6 +351,20 @@ export async function getBrowseAggregates(
 
 export async function getMe(cookie?: string): Promise<import("./types").Me> {
   return http<import("./types").Me>("/api/me", undefined, cookie);
+}
+
+// getMeShared is the browser's single /api/me request for the page, shared by
+// the rail components that each need it. A failure is not cached.
+let meOnce: Promise<import("./types").Me> | null = null;
+export function getMeShared(): Promise<import("./types").Me> {
+  if (!meOnce) {
+    const p = getMe();
+    meOnce = p;
+    p.catch(() => {
+      if (meOnce === p) meOnce = null;
+    });
+  }
+  return meOnce;
 }
 
 // archiveArtifact soft-deletes — sets deleted_at, hides from default
@@ -1141,12 +1167,13 @@ export function getCredentialUsage(
 export function createApiKey(
   name: string,
   scopes: string[],
-  ttlDays: number,
+  ttlDays: number | "never",
 ): Promise<CreatedApiKey> {
+  const expiry = ttlDays === "never" ? { never_expires: true } : { ttl_days: ttlDays };
   return http<CreatedApiKey>("/api/keys", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name, scopes, ttl_days: ttlDays }),
+    body: JSON.stringify({ name, scopes, ...expiry }),
   });
 }
 

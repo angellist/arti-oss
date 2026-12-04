@@ -6,6 +6,9 @@ import { useHtmlFitZoom } from "@/lib/useViewport";
 import { useExternalLinkMessage } from "@/lib/useExternalLinkMessage";
 import { useAppConsentMessage } from "@/lib/useAppConsentMessage";
 import { useDictationBridge } from "@/lib/useDictationBridge";
+import { useFramePermalinkMessage } from "@/lib/useFramePermalinkMessage";
+import { withCommentParam } from "@/lib/framePermalink";
+import { useFrameHashMessage } from "@/lib/useFrameHashMessage";
 
 // The full-page HTML iframe, plus the listener that keeps the browser URL
 // (?file=<path>) in sync as the reader follows in-content links from one
@@ -52,6 +55,11 @@ export default function FullPageHtmlFrame({
   useExternalLinkMessage(iframeRef);
   useAppConsentMessage(iframeRef);
   useDictationBridge(iframeRef);
+  useFramePermalinkMessage(iframeRef);
+  // Sender contract: a package document posts its fragment only after its load
+  // event, so its file-nav report (a script at </body>) always lands first and
+  // the rewrite below never races a mirror from the same document.
+  useFrameHashMessage(iframeRef);
 
   // The page's #fragment (a deck slide) is for the framed document, which cannot
   // read our URL. Server HTML carries no src, so the one load includes it; it is
@@ -60,6 +68,12 @@ export default function FullPageHtmlFrame({
   const hash = useSyncExternalStore(
     noSubscribe,
     () => (firstHash.current ??= window.location.hash),
+    noHash,
+  );
+  const firstSearch = useRef<string | null>(null);
+  const search = useSyncExternalStore(
+    noSubscribe,
+    () => (firstSearch.current ??= window.location.search),
     noHash,
   );
 
@@ -117,7 +131,7 @@ export default function FullPageHtmlFrame({
         ref={iframeRef}
         sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox allow-top-navigation-by-user-activation allow-downloads"
         data-src={src}
-        {...(src ? (hash === null ? {} : { src: src + hash }) : { srcDoc })}
+        {...(src ? (hash === null || search === null ? {} : { src: withCommentParam(src, search) + hash }) : { srcDoc })}
         title={title}
         className="block h-full w-full border-0 bg-white"
         // The reader's text scale and the fit-to-width factor are one zoom:

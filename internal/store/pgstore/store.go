@@ -26,6 +26,7 @@ import (
 
 	sqlc "github.com/angellist/arti-oss/gen/sqlc"
 	"github.com/angellist/arti-oss/internal/audit"
+	"github.com/angellist/arti-oss/internal/cataloglog"
 	"github.com/angellist/arti-oss/internal/paging"
 	"github.com/angellist/arti-oss/internal/rbac"
 	"github.com/angellist/arti-oss/internal/store/blob"
@@ -78,8 +79,9 @@ func IsPackageLike(artifactType string) bool {
 }
 
 var (
-	ErrNotFound = errors.New("pgstore: not found")
-	ErrConflict = errors.New("pgstore: conflict")
+	ErrNotFound             = errors.New("pgstore: not found")
+	ErrConflict             = errors.New("pgstore: conflict")
+	errLatestVersionChanged = fmt.Errorf("%w: latest version changed", ErrConflict)
 	// ErrInvalidInput marks callable-from-handler "client mistake" failures
 	// (missing required field, semantic violations like appending to a
 	// PACKAGE/ATTACHMENT) so the HTTP layer can return 400 instead of 500.
@@ -180,10 +182,16 @@ type PutInput struct {
 	// WrittenViaName is that credential's human name at write time, for
 	// display; see the migration for why it is stored rather than joined.
 	WrittenViaName string
-	Scopes         []string
-	Labels         []string
-	Metadata       json.RawMessage // optional, schema-less
-	AllowedAccess  []string        // glob-on-email patterns; nil → default '{*}'
+	// WriteOrigin is the caller's DECLARED provenance for this write — the
+	// harness, agent, session and turn behind it (see internal/writeorigin
+	// and migration 0047). Unverified by construction, so it is stored and
+	// displayed but never consulted for access. nil stores SQL NULL, which
+	// is also what a row written before the column looks like.
+	WriteOrigin   json.RawMessage
+	Scopes        []string
+	Labels        []string
+	Metadata      json.RawMessage // optional, schema-less
+	AllowedAccess []string        // glob-on-email patterns; nil → default '{*}'
 	// AllowedWrite is the write list. nil → SQL NULL (write follows read —
 	// the back-compat default). Non-nil (incl. empty) is authoritative;
 	// empty == creator-only. Unioned into AllowedAccess on insert so it
@@ -234,6 +242,10 @@ type PutInput struct {
 	// re-derives the next version number live rather than reusing
 	// anything from an earlier read. Returning an error aborts the Put.
 	CheckAccess func(ctx context.Context, prev sqlc.Artifact) error
+
+	// ExpectedLatestVersion, when set, must match the latest live version
+	// under the slug lock. Zero requires no live version.
+	ExpectedLatestVersion *int32
 }
 
 // applyAttachmentInvariants forces the rules that make ATTACHMENT rows safe
@@ -332,15 +344,12 @@ func (s *Store) Put(ctx context.Context, in PutInput) (sqlc.Artifact, error) {
 	in = applyAttachmentInvariants(in)
 
 	id := uuid.New()
-	sum := sha256.Sum256(in.Content)
-	sumHex := hex.EncodeToString(sum[:])
 	sz := int64(len(in.Content))
 
 	var (
 		inline  []byte
 		blobRef *string
-		shaPtr  = &sumHex
-		szPtr   = &sz
+		sumHex  string
 	)
 	switch {
 	case in.ArtifactType == TypeText && sz <= InlineMaxBytes:
@@ -348,15 +357,28 @@ func (s *Store) Put(ctx context.Context, in PutInput) (sqlc.Artifact, error) {
 		// inline rows still record sha+size for clients that care; check
 		// constraint only enforces them when blob_ref is set, but we always
 		// populate them for consistency.
+		sum := sha256.Sum256(in.Content)
+		sumHex = hex.EncodeToString(sum[:])
 	default:
 		key := s.blobKey(in.ArtifactType, id)
-		if _, err := s.blob.Put(ctx, key, bytes.NewReader(in.Content), blob.PutOpts{
+		result, err := s.blob.Put(ctx, key, in.Content, blob.PutOpts{
 			ContentType: in.ContentType,
-		}); err != nil {
+		})
+		if err != nil {
 			return sqlc.Artifact{}, fmt.Errorf("pgstore: blob put: %w", err)
 		}
+		sumHex = result.SHA256
 		blobRef = &key
 	}
+	// A Put that fails before commit leaves no row pointing at the fresh blob
+	// key, so delete it best-effort. Registered before Begin, it runs after the
+	// deferred Rollback has released the slug lock.
+	keepBlob := false
+	defer func() {
+		if !keepBlob && blobRef != nil {
+			_ = s.blob.Delete(context.WithoutCancel(ctx), *blobRef)
+		}
+	}()
 
 	meta := in.Metadata
 	if len(meta) == 0 {
@@ -387,8 +409,8 @@ func (s *Store) Put(ctx context.Context, in PutInput) (sqlc.Artifact, error) {
 			ContentType:     in.ContentType,
 			InlineContent:   inline,
 			BlobRef:         blobRef,
-			SHA256:          shaPtr,
-			SizeBytes:       szPtr,
+			SHA256:          &sumHex,
+			SizeBytes:       &sz,
 			Creator:         in.Creator,
 			Scope:           legacyScope,
 			Scopes:          in.Scopes,
@@ -399,6 +421,7 @@ func (s *Store) Put(ctx context.Context, in PutInput) (sqlc.Artifact, error) {
 			CommentsEnabled: commentsEnabled,
 			WrittenVia:      strPtrOrNil(in.WrittenVia),
 			WrittenViaName:  strPtrOrNil(in.WrittenViaName),
+			WriteOrigin:     in.WriteOrigin,
 			MapID:           in.MapID,
 			AssertedBy:      strPtrOrNil(in.AssertedBy),
 		}
@@ -408,6 +431,8 @@ func (s *Store) Put(ctx context.Context, in PutInput) (sqlc.Artifact, error) {
 	// inherit a comment switch or ACL from, and nothing to serialize against.
 	if in.NamedSlug == nil {
 		in = withAsserterReader(in)
+		// An autocommit insert error doesn't prove the row is absent.
+		keepBlob = true
 		row, err := s.q.InsertArtifact(ctx, insertParams(nil, finalAccess(in.AllowedAccess, in.AllowedWrite), in.AllowedWrite, in.ArtifactType != TypeApp))
 		if err != nil {
 			return sqlc.Artifact{}, fmt.Errorf("pgstore: insert: %w", err)
@@ -468,6 +493,15 @@ func (s *Store) Put(ctx context.Context, in PutInput) (sqlc.Artifact, error) {
 	commentsEnabled := in.ArtifactType != TypeApp
 	var livePrev *sqlc.Artifact
 	prev, err := qtx.GetLatestArtifactBySlug(ctx, in.NamedSlug)
+	if in.ExpectedLatestVersion != nil && (err == nil || errors.Is(err, pgx.ErrNoRows)) {
+		var actual int32
+		if err == nil && prev.Version != nil {
+			actual = *prev.Version
+		}
+		if actual != *in.ExpectedLatestVersion {
+			return sqlc.Artifact{}, errLatestVersionChanged
+		}
+	}
 	switch {
 	case err == nil:
 		if in.CheckAccess != nil {
@@ -562,6 +596,8 @@ func (s *Store) Put(ctx context.Context, in PutInput) (sqlc.Artifact, error) {
 		}
 	}
 
+	// A commit error doesn't prove the row is absent, so keep the blob from here.
+	keepBlob = true
 	if err := tx.Commit(ctx); err != nil {
 		return sqlc.Artifact{}, fmt.Errorf("pgstore: commit: %w", err)
 	}
@@ -674,7 +710,11 @@ type AppendInput struct {
 	AssertedBy     string // see PutInput.AssertedBy
 	WrittenVia     string // see PutInput.WrittenVia
 	WrittenViaName string // see PutInput.WrittenViaName
-	ContentType    string // optional override; defaults to prior version's content_type
+	// WriteOrigin is this append's declared provenance; see
+	// PutInput.WriteOrigin. Per-version like everything else here: v2 says
+	// which run appended it, not which run created v1.
+	WriteOrigin json.RawMessage
+	ContentType string // optional override; defaults to prior version's content_type
 
 	// These four override the prior version's metadata on the new
 	// version. Nil → inherit. Pass empty slice / empty string to clear.
@@ -701,13 +741,12 @@ type AppendInput struct {
 // (auto-create), seeded only with the new content (no separator since
 // nothing precedes it).
 //
-// Concurrency: under racing Append calls on the same slug, the unique
-// (slug, version) index forces one writer to lose with a unique
-// violation. The loser must retry the read+concat+write. We do up to
-// `appendMaxRetries` retries internally to absorb common races; higher
-// contention surfaces ErrConflict to the caller.
+// Concurrency: Put checks the version used for concatenation under its slug
+// lock. A stale base retries the read+concat+write, without holding a transaction
+// across body reads or uploads. After appendMaxRetries attempts, contention
+// surfaces ErrConflict to the caller.
 //
-// Only TEXT and PACKAGE artifacts can be appended; ATTACHMENT is
+// Only TEXT artifacts can be appended; ATTACHMENT is
 // slugless and single-version by design (see applyAttachmentInvariants).
 func (s *Store) Append(ctx context.Context, in AppendInput) (sqlc.Artifact, error) {
 	if in.NamedSlug == "" {
@@ -736,6 +775,7 @@ func (s *Store) Append(ctx context.Context, in AppendInput) (sqlc.Artifact, erro
 				return sqlc.Artifact{}, fmt.Errorf("%w: append-to-new-slug requires content_type", ErrInvalidInput)
 			}
 			slug := in.NamedSlug
+			var expected int32
 			row, err := s.Put(ctx, PutInput{
 				ArtifactType:   TypeText,
 				NamedSlug:      &slug,
@@ -748,6 +788,7 @@ func (s *Store) Append(ctx context.Context, in AppendInput) (sqlc.Artifact, erro
 				AssertedBy:     in.AssertedBy,
 				WrittenVia:     in.WrittenVia,
 				WrittenViaName: in.WrittenViaName,
+				WriteOrigin:    in.WriteOrigin,
 				Scopes:         in.Scopes,
 				Labels:         in.Labels,
 				AllowedAccess:  dereferenceSlice(in.AllowedAccess),
@@ -758,8 +799,10 @@ func (s *Store) Append(ctx context.Context, in AppendInput) (sqlc.Artifact, erro
 				// re-validates access/authority even if we lose the create
 				// race and a prior version appears (DD-0055 D8).
 				CheckAccess: in.CheckAccess,
+
+				ExpectedLatestVersion: &expected,
 			})
-			if err == nil || !isUniqueViolation(err) {
+			if err == nil || (!errors.Is(err, errLatestVersionChanged) && !isUniqueViolation(err)) {
 				return row, err
 			}
 			// Lost the create-race; another writer just inserted v1.
@@ -852,6 +895,7 @@ func (s *Store) Append(ctx context.Context, in AppendInput) (sqlc.Artifact, erro
 			AssertedBy:     in.AssertedBy,
 			WrittenVia:     in.WrittenVia,
 			WrittenViaName: in.WrittenViaName,
+			WriteOrigin:    in.WriteOrigin,
 			Scopes:         scopes,
 			Labels:         labels,
 			AllowedAccess:  access,
@@ -862,14 +906,16 @@ func (s *Store) Append(ctx context.Context, in AppendInput) (sqlc.Artifact, erro
 			// an ACL change landing between this loop's read and the insert
 			// can't be straddled (DD-0055 D8).
 			CheckAccess: in.CheckAccess,
+
+			ExpectedLatestVersion: prev.Version,
 		})
 		if err == nil {
 			return row, nil
 		}
-		if !isUniqueViolation(err) {
+		if !errors.Is(err, errLatestVersionChanged) && !isUniqueViolation(err) {
 			return sqlc.Artifact{}, err
 		}
-		// Lost a (slug, version) race. Retry from a fresh read.
+		// The base changed before insertion. Re-read and rebuild the body.
 		lastErr = err
 	}
 	if lastErr != nil {
@@ -878,7 +924,7 @@ func (s *Store) Append(ctx context.Context, in AppendInput) (sqlc.Artifact, erro
 	return sqlc.Artifact{}, fmt.Errorf("%w: append after %d retries", ErrConflict, appendMaxRetries)
 }
 
-// appendMaxRetries caps the Append retry budget on (slug, version)
+// appendMaxRetries caps the Append attempt budget on stale-base and
 // unique-violation races. Sized to absorb N concurrent appenders on
 // the same slug — under N writers, the unlucky one may have to retry
 // up to N-1 times waiting for prior versions to commit. 8 covers
@@ -1079,11 +1125,25 @@ func (s *Store) SlugLiveVersionStats(ctx context.Context, slug, caller string) (
 // rows, the reader is in-memory; for blob_ref rows it streams from S3.
 // Caller must Close.
 func (s *Store) Content(ctx context.Context, row sqlc.Artifact) (io.ReadCloser, error) {
+	return s.content(ctx, row, false)
+}
+
+// ContentSeekable requests a seekable reader when the blob store supports one.
+func (s *Store) ContentSeekable(ctx context.Context, row sqlc.Artifact) (io.ReadCloser, error) {
+	return s.content(ctx, row, true)
+}
+
+func (s *Store) content(ctx context.Context, row sqlc.Artifact, seekable bool) (io.ReadCloser, error) {
 	if row.InlineContent != nil {
 		return io.NopCloser(bytes.NewReader(row.InlineContent)), nil
 	}
 	if row.BlobRef == nil {
 		return nil, fmt.Errorf("pgstore: row %s has no content", uuidFrom(row.ArtifactID))
+	}
+	if seekable {
+		if store, ok := s.blob.(blob.Seekable); ok {
+			return store.GetSeekable(ctx, *row.BlobRef)
+		}
 	}
 	rc, _, err := s.blob.Get(ctx, *row.BlobRef)
 	return rc, err
@@ -1101,16 +1161,22 @@ type ListInput struct {
 	Creator      *string
 	// Owner filters on the document owner (ownerSQL), not the version's creator.
 	Owner *string
+	// Access keeps rows where this email is the creator or a literal,
+	// case-insensitive entry in allowed_access or allowed_write. No glob.
+	Access *string
 	// WrittenVia filters on the credential that made the write
 	// (artifacts.written_via). Glob-aware like the other scalar filters, so
 	// `apikey:*` narrows to every key-written document.
 	WrittenVia *string
 	// BookmarkedBy keeps only slugs this email has bookmarked. An empty value
 	// matches nothing, so a caller with no identity gets an empty list.
-	BookmarkedBy *string
-	Scope        *string
-	Slug         *string
-	Labels       []string
+	BookmarkedBy  *string
+	Scope         *string
+	Slug          *string
+	Labels        []string
+	OriginHarness *string
+	OriginSession *string
+	OriginAgent   *string
 	// Not* fields are exclusions parsed from `-field:value` tokens. Each
 	// value is an independent NOT condition (ANDed together), so
 	// `-label:a -label:b` excludes rows carrying either. Glob (`*`) is
@@ -1127,6 +1193,11 @@ type ListInput struct {
 	Q               string // optional substring; empty == no substring filter
 	OrderBy         string
 	OrderDir        string
+	SkipTotal       bool // skip the COUNT: Total is -1 and HasMore says whether another page exists
+	CountOnly       bool // run only the COUNT: Rows is empty
+	// WithContent also loads inline bodies, for a caller that reads each
+	// row's bytes (Content). Catalog pages leave it off: see summaryColumns.
+	WithContent bool
 	// CallerEmail is the requester's identity. When set, results are
 	// filtered to artifacts where caller matches allowed_access (or is
 	// the creator). Empty == no access filter (callers responsible for
@@ -1153,8 +1224,17 @@ const ScopeAppCouch = "app:couch"
 
 // ListResult bundles rows + total count.
 type ListResult struct {
-	Rows  []sqlc.Artifact
-	Total int64
+	Rows    []sqlc.Artifact
+	Total   int64
+	HasMore bool // set only when ListInput.SkipTotal
+}
+
+// notNullSortColumns are the sortableColumns values declared NOT NULL.
+var notNullSortColumns = map[string]bool{
+	"title":         true,
+	"artifact_type": true,
+	"creator":       true,
+	"created_at":    true,
 }
 
 // sortableColumns maps API-facing sort keys to SQL column names. Anything
@@ -1183,6 +1263,15 @@ var sortableColumns = map[string]string{
    COALESCE(NULLIF(artifacts.named_slug, ''), artifacts.artifact_id::text))`,
 }
 
+// summaryColumns is every artifacts column in sqlc.Artifact field order, with
+// inline_content read as NULL. Catalog and search pages render metadata only,
+// and an inline body is up to 64 KiB per row, so a page that selected it would
+// ship megabytes nobody reads. A row read this way has no Content.
+const summaryColumns = `artifact_id, artifact_type, named_slug, version, title, description,
+ content_type, NULL::bytea AS inline_content, blob_ref, sha256, size_bytes, creator, scope,
+ labels, metadata, created_at, modified_at, deleted_at, allowed_access, scopes, allowed_write,
+ comments_enabled, written_via, written_via_name, map_id, asserted_by, write_origin`
+
 // List builds the rows + count queries dynamically so sort fields stay
 // in the SQL plan (vs. layering CASE-WHEN over a sqlc-generated query).
 // Filters are joined with AND; an empty input returns every non-deleted
@@ -1191,6 +1280,13 @@ func (s *Store) List(ctx context.Context, in ListInput) (ListResult, error) {
 	in.Limit = paging.ClampLimit(in.Limit)
 	if in.Offset < 0 {
 		in.Offset = 0
+	}
+	// An origin filter asks for every version that run wrote; collapsing to each
+	// slug's newest version would drop writes another session appended over.
+	if (in.OriginHarness != nil && *in.OriginHarness != "") ||
+		(in.OriginSession != nil && *in.OriginSession != "") ||
+		(in.OriginAgent != nil && *in.OriginAgent != "") {
+		in.LatestPerSlug = false
 	}
 
 	where, args := buildWhere(in)
@@ -1201,6 +1297,12 @@ func (s *Store) List(ctx context.Context, in ListInput) (ListResult, error) {
 	if blockSQL != "" {
 		where = append(where, blockSQL)
 		args = append(args, blockPats)
+	}
+	prefix, from := "", "artifacts"
+	if in.BookmarkedBy != nil {
+		args = append(args, *in.BookmarkedBy)
+		prefix = bookmarkCandidates(in, len(args))
+		from = "bookmark_candidates AS artifacts"
 	}
 	orderCol := sortableColumns[in.OrderBy]
 	if orderCol == "" {
@@ -1219,7 +1321,11 @@ func (s *Store) List(ctx context.Context, in ListInput) (ListResult, error) {
 
 	// $N placeholders for LIMIT/OFFSET — appended last so existing $1..$N
 	// from buildWhere don't shift.
-	args = append(args, in.Limit, in.Offset)
+	fetch := in.Limit
+	if in.SkipTotal {
+		fetch++
+	}
+	args = append(args, fetch, in.Offset)
 	limitPos := len(args) - 1
 	offsetPos := len(args)
 
@@ -1227,27 +1333,85 @@ func (s *Store) List(ctx context.Context, in ListInput) (ListResult, error) {
 	if len(where) > 0 {
 		whereSQL = "WHERE " + strings.Join(where, " AND ")
 	}
+	// NULLS LAST is spelled out only for nullable sort columns: on created_at
+	// it stops Postgres using ix_artifacts_created and forces a full scan.
+	nulls := " NULLS LAST"
+	if notNullSortColumns[orderCol] {
+		nulls = ""
+	}
+	cols := summaryColumns
+	if in.WithContent {
+		cols = "*"
+	}
 	rowsSQL := fmt.Sprintf(
-		"SELECT * FROM artifacts %s ORDER BY %s %s NULLS LAST, artifact_id LIMIT $%d OFFSET $%d",
-		whereSQL, orderCol, orderDir, limitPos, offsetPos,
+		"%sSELECT %s FROM %s %s ORDER BY %s %s%s, artifact_id LIMIT $%d OFFSET $%d",
+		prefix, cols, from, whereSQL, orderCol, orderDir, nulls, limitPos, offsetPos,
 	)
-	countSQL := fmt.Sprintf("SELECT COUNT(*) FROM artifacts %s", whereSQL)
+	countSQL := fmt.Sprintf("%sSELECT COUNT(*) FROM %s %s", prefix, from, whereSQL)
 
+	logEntry := cataloglog.FromContext(ctx)
+	// COUNT uses the same filter args minus the two trailing limit/offset values.
+	var total int64
+	count := func() error {
+		defer logEntry.Phase("count_ms")()
+		return s.pool.QueryRow(ctx, countSQL, args[:len(args)-2]...).Scan(&total)
+	}
+	if in.CountOnly {
+		if err := count(); err != nil {
+			return ListResult{}, fmt.Errorf("pgstore: count: %w", err)
+		}
+		return ListResult{Rows: []sqlc.Artifact{}, Total: total}, nil
+	}
+
+	finishList := logEntry.Phase("list_ms")
 	rs, err := s.pool.Query(ctx, rowsSQL, args...)
 	if err != nil {
+		finishList()
 		return ListResult{}, fmt.Errorf("pgstore: list: %w", err)
 	}
 	rows, err := pgx.CollectRows(rs, pgx.RowToStructByPos[sqlc.Artifact])
+	finishList()
 	if err != nil {
 		return ListResult{}, fmt.Errorf("pgstore: list collect: %w", err)
 	}
 
-	// COUNT uses the same filter args minus the two trailing limit/offset values.
-	var total int64
-	if err := s.pool.QueryRow(ctx, countSQL, args[:len(args)-2]...).Scan(&total); err != nil {
+	if in.SkipTotal {
+		more := len(rows) > int(in.Limit)
+		if more {
+			rows = rows[:in.Limit]
+		}
+		return ListResult{Rows: rows, Total: -1, HasMore: more}, nil
+	}
+
+	if err := count(); err != nil {
 		return ListResult{}, fmt.Errorf("pgstore: count: %w", err)
 	}
 	return ListResult{Rows: rows, Total: total}, nil
+}
+
+func bookmarkCandidates(in ListInput, emailArg int) string {
+	archive := " AND a.deleted_at IS NULL"
+	if in.OnlyArchived {
+		archive = " AND a.deleted_at IS NOT NULL"
+	} else if in.IncludeArchived {
+		archive = ""
+	}
+	latest := ""
+	if in.LatestPerSlug {
+		latest = " AND a.version = (SELECT MAX(b.version) FROM artifacts b WHERE b.named_slug = r.view_key" + strings.ReplaceAll(archive, "a.", "b.") + ")"
+	}
+	return fmt.Sprintf(`WITH bookmark_candidates AS MATERIALIZED (
+ SELECT a.* FROM artifact_bookmarks r
+ CROSS JOIN LATERAL (
+   (SELECT a.* FROM artifacts a WHERE a.named_slug = r.view_key AND a.named_slug <> ''%s%s)
+   UNION ALL
+   (SELECT a.* FROM artifacts a
+    WHERE (a.named_slug IS NULL OR a.named_slug = '')
+      AND a.artifact_id = CASE WHEN r.view_key ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                              THEN r.view_key::uuid END)
+ ) a
+ WHERE r.email = lower($%d)
+) `, archive, latest, emailArg)
 }
 
 // Search is List + a substring filter on title/description/slug. The
@@ -1330,11 +1494,31 @@ func buildWhere(in ListInput) (where []string, args []any) {
 	if in.WrittenVia != nil && *in.WrittenVia != "" {
 		addFilter("written_via", *in.WrittenVia)
 	}
+	// JSONB key extraction, not a column: `->>` yields NULL for a row that
+	// declared nothing, so both the `=` and the ILIKE form drop unstamped
+	// rows rather than matching them. Key names are compile-time constants
+	// here; only the value is a bound parameter.
+	if in.OriginHarness != nil && *in.OriginHarness != "" {
+		addFilter("write_origin ->> 'harness'", *in.OriginHarness)
+	}
+	if in.OriginSession != nil && *in.OriginSession != "" {
+		addFilter("write_origin ->> 'session'", *in.OriginSession)
+	}
+	if in.OriginAgent != nil && *in.OriginAgent != "" {
+		addFilter("write_origin ->> 'agent'", *in.OriginAgent)
+	}
 	if in.Creator != nil && *in.Creator != "" {
 		addFilter("creator", *in.Creator)
 	}
 	if in.Owner != nil && *in.Owner != "" {
 		addFilter("lower"+ownerSQL, strings.ToLower(*in.Owner))
+	}
+	if in.Access != nil && *in.Access != "" {
+		args = append(args, *in.Access)
+		i := len(args)
+		where = append(where, fmt.Sprintf(`(lower(creator) = lower($%d)
+ OR EXISTS (SELECT 1 FROM unnest(allowed_access) p WHERE lower(p) = lower($%d))
+ OR EXISTS (SELECT 1 FROM unnest(allowed_write) p WHERE lower(p) = lower($%d)))`, i, i, i))
 	}
 	if in.BookmarkedBy != nil {
 		args = append(args, *in.BookmarkedBy)
@@ -1422,7 +1606,11 @@ func buildWhere(in ListInput) (where []string, args []any) {
 			)
 		)`)
 	}
-	if in.CallerEmail != "" {
+	return appendReadACL(where, args, in.CallerEmail, in.CallerGroups)
+}
+
+func appendReadACL(where []string, args []any, caller string, groups []string) ([]string, []any) {
+	if caller != "" {
 		// Access filter — caller must be the creator OR match one of
 		// the allowed_access patterns. Matching is case-insensitive and
 		// whole-string-anchored. `*` (alone, the default) matches all
@@ -1432,7 +1620,7 @@ func buildWhere(in ListInput) (where []string, args []any) {
 		//
 		// The EXISTS subquery short-circuits per row; with typical
 		// allowed_access arrays of 1–5 entries the cost is negligible.
-		args = append(args, in.CallerEmail)
+		args = append(args, caller)
 		i := len(args)
 		// Group access: the row grants the caller if allowed_access overlaps
 		// the caller's group tokens. `&&` is the Postgres array-overlap
@@ -1440,21 +1628,21 @@ func buildWhere(in ListInput) (where []string, args []any) {
 		// are normalized on write; CallerGroups builds tokens from them), so a
 		// plain overlap is exact. An empty/NULL token array can't overlap, so
 		// non-members simply don't get the extra grant.
-		args = append(args, in.CallerGroups)
+		args = append(args, groups)
 		gi := len(args)
 		// Pattern translation:
-		//   1. Escape pre-existing `%` / `_` in p so e.g. `alice_test@a.com`
+		//   1. Escape backslashes and pre-existing `%` / `_` in p so e.g. `alice_test@a.com`
 		//      doesn't become a wildcard.
 		//   2. Map glob `*`→`%` and `?`→`_`.
 		// LIKE matches with ESCAPE '\' so the escaped wildcards stay literal.
 		where = append(where, fmt.Sprintf(`(
-			creator = $%d
+			lower(creator) = lower($%d)
 			OR allowed_access && $%d::text[]
 			OR EXISTS (
 				SELECT 1 FROM unnest(allowed_access) p
 				WHERE p = '*'
 				   OR lower(p) = lower($%d)
-				   OR lower($%d) LIKE lower(translate(replace(replace(p, '%%', '\%%'), '_', '\_'), '*?', '%%_')) ESCAPE '\'
+				   OR lower($%d) LIKE lower(translate(replace(replace(replace(p, '\', '\\'), '%%', '\%%'), '_', '\_'), '*?', '%%_')) ESCAPE '\'
 			)
 		)`, i, gi, i, i))
 	}
@@ -1480,6 +1668,26 @@ func globToLike(s string) string {
 	return strings.ReplaceAll(s, "*", "%")
 }
 
+// LatestIDBySlug returns the latest live artifact's ID without loading its body.
+// Missing or blocked slugs return ErrNotFound.
+func (s *Store) LatestIDBySlug(ctx context.Context, slug string) (uuid.UUID, error) {
+	blocked, err := s.BlockedSlug(ctx, slug)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	if blocked {
+		return uuid.Nil, ErrNotFound
+	}
+	id, err := s.q.GetLatestArtifactIDBySlug(ctx, &slug)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return uuid.Nil, ErrNotFound
+	}
+	if err != nil {
+		return uuid.Nil, err
+	}
+	return UUIDFromPG(id), nil
+}
+
 func (s *Store) Versions(ctx context.Context, slug string) ([]sqlc.Artifact, error) {
 	rows, err := s.q.ListArtifactVersions(ctx, &slug)
 	if err != nil {
@@ -1488,9 +1696,10 @@ func (s *Store) Versions(ctx context.Context, slug string) ([]sqlc.Artifact, err
 	return s.dropBlocked(ctx, rows)
 }
 
-// GetByIDs fetches artifacts by a set of UUIDs. The result order is
-// arbitrary — callers that need a specific order (e.g. relevance) must
-// re-sort. Missing IDs are silently omitted.
+// GetByIDs fetches artifacts by a set of UUIDs, without inline bodies (see
+// summaryColumns): it hydrates search hits, which render metadata only. The
+// result order is arbitrary — callers that need a specific order (e.g.
+// relevance) must re-sort. Missing IDs are silently omitted.
 func (s *Store) GetByIDs(ctx context.Context, ids []uuid.UUID) ([]sqlc.Artifact, error) {
 	if len(ids) == 0 {
 		return nil, nil
@@ -1499,9 +1708,14 @@ func (s *Store) GetByIDs(ctx context.Context, ids []uuid.UUID) ([]sqlc.Artifact,
 	for i, id := range ids {
 		pgIDs[i] = pgUUID(id)
 	}
-	rows, err := s.q.GetArtifactsByIDs(ctx, pgIDs)
+	rs, err := s.pool.Query(ctx,
+		"SELECT "+summaryColumns+" FROM artifacts WHERE artifact_id = ANY($1::uuid[])", pgIDs)
 	if err != nil {
 		return nil, fmt.Errorf("pgstore: get by ids: %w", err)
+	}
+	rows, err := pgx.CollectRows(rs, pgx.RowToStructByPos[sqlc.Artifact])
+	if err != nil {
+		return nil, fmt.Errorf("pgstore: get by ids collect: %w", err)
 	}
 	return s.dropBlocked(ctx, rows)
 }
@@ -2079,11 +2293,7 @@ func (s *Store) Aggregates(ctx context.Context, in AggregatesInput) (AggregatesR
 		limit = 20
 	}
 
-	// Mirror buildWhere's access predicate so histograms exclude
-	// artifacts the caller can't read. Empty caller (admin path) skips
-	// the filter entirely. Must stay in sync with buildWhere — including
-	// the group-overlap branch, so a group member's histograms count the
-	// artifacts they can actually see.
+	// Share the list query's read filter; an empty caller skips it for admins.
 	accessClause := ""
 	args := []any{limit}
 	if in.CallerEmail != "" {
@@ -2091,17 +2301,9 @@ func (s *Store) Aggregates(ctx context.Context, in AggregatesInput) (AggregatesR
 		if err != nil {
 			return AggregatesResult{}, err
 		}
-		args = append(args, in.CallerEmail, groups)
-		accessClause = ` AND (
-			creator = $2
-			OR allowed_access && $3::text[]
-			OR EXISTS (
-				SELECT 1 FROM unnest(allowed_access) p
-				WHERE p = '*'
-				   OR lower(p) = lower($2)
-				   OR lower($2) LIKE lower(translate(replace(replace(p, '%', '\%'), '_', '\_'), '*?', '%_')) ESCAPE '\'
-			)
-		)`
+		var where []string
+		where, args = appendReadACL(nil, args, in.CallerEmail, groups)
+		accessClause = " AND " + strings.Join(where, " AND ")
 	}
 
 	// Blocked documents are absent from the facet counts too, so a count is
@@ -2372,17 +2574,9 @@ func (s *Store) BrowseAggregates(ctx context.Context, in BrowseAggregatesInput) 
 		if err != nil {
 			return BrowseAggregatesResult{}, err
 		}
-		args = append(args, in.CallerEmail, groups)
-		accessClause = ` AND (
-			creator = $1
-			OR allowed_access && $2::text[]
-			OR EXISTS (
-				SELECT 1 FROM unnest(allowed_access) p
-				WHERE p = '*'
-				   OR lower(p) = lower($1)
-				   OR lower($1) LIKE lower(translate(replace(replace(p, '%', '\%'), '_', '\_'), '*?', '%_')) ESCAPE '\'
-			)
-		)`
+		var where []string
+		where, args = appendReadACL(nil, args, in.CallerEmail, groups)
+		accessClause = " AND " + strings.Join(where, " AND ")
 	}
 	blockClause, blockPats, err := s.blockFilterSQL(ctx, len(args)+1)
 	if err != nil {

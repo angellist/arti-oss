@@ -2,8 +2,11 @@ package artifacts
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"runtime/debug"
 	"strconv"
 	"sync"
 	"time"
@@ -59,6 +62,12 @@ type aggregatesEntry struct {
 	refreshing bool
 }
 
+type aggregatesLoad struct {
+	done chan struct{}
+	out  AggregatesResponse
+	err  error
+}
+
 // aggregatesCache is keyed per caller because aggregates depend on what the
 // caller can read; a single shared slot would leak labels across users.
 // Process-local, so each pod keeps its own copy.
@@ -66,6 +75,7 @@ type aggregatesCache struct {
 	mu      sync.Mutex
 	ttl     time.Duration
 	entries map[string]*aggregatesEntry
+	loading map[string]*aggregatesLoad
 }
 
 var aggCache = &aggregatesCache{ttl: aggregatesCacheTTL, entries: map[string]*aggregatesEntry{}}
@@ -88,14 +98,60 @@ func (c *aggregatesCache) get(ctx context.Context, caller string, load func(cont
 		c.mu.Unlock()
 		return out, nil
 	}
-	c.mu.Unlock()
-
-	out, err := load(ctx)
-	if err != nil {
-		return AggregatesResponse{}, err
+	pending := c.loading[caller]
+	if pending == nil {
+		if c.loading == nil {
+			c.loading = make(map[string]*aggregatesLoad)
+		}
+		pending = &aggregatesLoad{done: make(chan struct{})}
+		c.loading[caller] = pending
+		go c.loadCold(context.WithoutCancel(ctx), caller, load, pending)
 	}
-	c.store(caller, out)
-	return out, nil
+	c.mu.Unlock()
+	select {
+	case <-pending.done:
+		return pending.out, pending.err
+	case <-ctx.Done():
+		return AggregatesResponse{}, ctx.Err()
+	}
+}
+
+func (c *aggregatesCache) loadCold(ctx context.Context, caller string, load func(context.Context) (AggregatesResponse, error), pending *aggregatesLoad) {
+	ctx, cancel := context.WithTimeout(ctx, aggregatesRefreshTimeout)
+	defer cancel()
+	var out AggregatesResponse
+	var err error
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("aggregates load panicked: %v", p)
+			slog.Error("aggregates cold load panicked", "err", err, "stack", string(debug.Stack()))
+		}
+		if err != nil {
+			out = AggregatesResponse{}
+		}
+		c.mu.Lock()
+		if err == nil {
+			if c.entries == nil {
+				c.entries = make(map[string]*aggregatesEntry)
+			}
+			c.entries[caller] = &aggregatesEntry{at: time.Now(), cached: out}
+		}
+		pending.out, pending.err = out, err
+		delete(c.loading, caller)
+		close(pending.done)
+		c.mu.Unlock()
+	}()
+	out, err = load(ctx)
+}
+
+func (c *aggregatesCache) warm(ctx context.Context, caller string, load func(context.Context) (AggregatesResponse, error)) {
+	go func() {
+		ctx, cancel := context.WithTimeout(ctx, aggregatesRefreshTimeout)
+		defer cancel()
+		if _, err := c.get(ctx, caller, load); err != nil {
+			slog.Warn("aggregates cache warm-up failed", "err", err)
+		}
+	}()
 }
 
 func (c *aggregatesCache) refresh(ctx context.Context, caller string, load func(context.Context) (AggregatesResponse, error)) {
@@ -122,6 +178,14 @@ func (c *aggregatesCache) store(caller string, out AggregatesResponse) {
 
 // myLabelsLimit is how many of the caller's own labels the sidebar shows.
 const myLabelsLimit = 20
+
+// WarmAggregates loads the shared admin histograms without blocking startup.
+// Caller-specific histograms and labels are populated on demand.
+func (s *Service) WarmAggregates(ctx context.Context) {
+	aggCache.warm(ctx, "", func(ctx context.Context) (AggregatesResponse, error) {
+		return s.loadAggregates(ctx, "")
+	})
+}
 
 // Aggregates returns label/scope histograms restricted to artifacts
 // `caller` can read. Admins should pass "" so the filter is bypassed
@@ -195,15 +259,24 @@ func (s *Service) loadAggregates(ctx context.Context, caller string) (Aggregates
 func (s *Service) httpAggregates(w http.ResponseWriter, r *http.Request) {
 	caller, err := s.callerForList(r.Context())
 	if err != nil {
-		writeInternal(w, r, err)
+		writeAggregatesError(w, r, err)
 		return
 	}
 	res, err := s.Aggregates(r.Context(), caller, auth.EmailFromContext(r.Context()))
 	if err != nil {
-		writeInternal(w, r, err)
+		writeAggregatesError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func writeAggregatesError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, context.DeadlineExceeded) {
+		logRequestFailure(r, slog.LevelWarn, err)
+		writeError(w, http.StatusServiceUnavailable, "timeout", "aggregates request timed out")
+		return
+	}
+	writeInternal(w, r, err)
 }
 
 // browseFacets are the facet keys the Browse page may request — validated

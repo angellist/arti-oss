@@ -41,7 +41,7 @@ type Minted struct {
 	Name      string
 	KeyPrefix string
 	Scopes    []string
-	ExpiresAt time.Time
+	ExpiresAt *time.Time // nil: never expires
 }
 
 // Service handles the mint/list/revoke HTTP layer for API keys.
@@ -84,15 +84,17 @@ func (s *Service) Mount(r chi.Router, mintLimiter func(http.Handler) http.Handle
 // ─── request/response types ─────────────────────────────────────────────────
 
 type serviceKeyReq struct {
-	OwnerEmail string `json:"owner_email"`
-	Name       string `json:"name"`
-	TTLDays    int    `json:"ttl_days"`
+	OwnerEmail   string `json:"owner_email"`
+	Name         string `json:"name"`
+	TTLDays      int    `json:"ttl_days"`
+	NeverExpires bool   `json:"never_expires"`
 }
 
 type createReq struct {
-	Name    string   `json:"name"`
-	Scopes  []string `json:"scopes"`
-	TTLDays int      `json:"ttl_days"`
+	Name         string   `json:"name"`
+	Scopes       []string `json:"scopes"`
+	TTLDays      int      `json:"ttl_days"`
+	NeverExpires bool     `json:"never_expires"`
 }
 
 // apiKeyView is the JSON view of an api_keys row; never exposes key_hash.
@@ -103,7 +105,7 @@ type apiKeyView struct {
 	OwnerEmail string     `json:"owner_email"`
 	Scopes     []string   `json:"scopes"`
 	CreatedAt  time.Time  `json:"created_at"`
-	ExpiresAt  time.Time  `json:"expires_at"`
+	ExpiresAt  *time.Time `json:"expires_at"` // null: never expires
 	LastUsedAt *time.Time `json:"last_used_at"`
 	RevokedAt  *time.Time `json:"revoked_at"`
 }
@@ -122,7 +124,7 @@ func toView(row sqlc.ApiKey) apiKeyView {
 		OwnerEmail: row.OwnerEmail,
 		Scopes:     row.Scopes,
 		CreatedAt:  row.CreatedAt.Time,
-		ExpiresAt:  row.ExpiresAt.Time,
+		ExpiresAt:  timePtr(row.ExpiresAt),
 	}
 	if row.LastUsedAt.Valid {
 		t := row.LastUsedAt.Time
@@ -190,7 +192,7 @@ func (s *Service) httpCreate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "service keys are minted by an admin for a service principal (POST /api/admin/service-keys)")
 		return
 	}
-	s.mint(w, r, email, "", scope, body.Name, body.TTLDays)
+	s.mint(w, r, email, "", scope, body.Name, body.TTLDays, body.NeverExpires)
 }
 
 // httpMintServiceKey is an admin minting a key for a service principal: a
@@ -232,16 +234,32 @@ func (s *Service) httpMintServiceKey(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "owner_email must be an active service principal added by an admin")
 		return
 	}
-	s.mint(w, r, owner, caller, auth.ServiceScope, body.Name, body.TTLDays)
+	s.mint(w, r, owner, caller, auth.ServiceScope, body.Name, body.TTLDays, body.NeverExpires)
 }
 
 // mint stores a new key for owner and returns its plaintext once. mintedBy is
-// empty when the owner mints their own key.
-func (s *Service) mint(w http.ResponseWriter, r *http.Request, owner, mintedBy, scope, name string, ttlDays int) {
+// empty when the owner mints their own key. Only a MANAGE_API_KEYS admin may
+// mint a key that never expires.
+func (s *Service) mint(w http.ResponseWriter, r *http.Request, owner, mintedBy, scope, name string, ttlDays int, neverExpires bool) {
 	scopes := []string{scope}
 	if name == "" {
 		writeErr(w, http.StatusBadRequest, "name is required")
 		return
+	}
+	if neverExpires {
+		caller := owner
+		if mintedBy != "" {
+			caller = mintedBy
+		}
+		ok, err := s.canManageAll(r.Context(), caller)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "permission check failed")
+			return
+		}
+		if !ok {
+			writeErr(w, http.StatusForbidden, "only an admin with MANAGE_API_KEYS can mint a key that never expires")
+			return
+		}
 	}
 
 	// Clamp TTL: default 90d, minimum 1d, maximum maxTTL.
@@ -256,6 +274,11 @@ func (s *Service) mint(w http.ResponseWriter, r *http.Request, owner, mintedBy, 
 		ttl = s.maxTTL
 	}
 
+	expiresAt := pgtype.Timestamptz{Time: time.Now().Add(ttl), Valid: true}
+	if neverExpires {
+		expiresAt = pgtype.Timestamptz{}
+	}
+
 	plaintext, hash, prefix, err := GenerateKey(scope)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "key generation failed")
@@ -268,7 +291,7 @@ func (s *Service) mint(w http.ResponseWriter, r *http.Request, owner, mintedBy, 
 		OwnerEmail: owner,
 		Name:       name,
 		Scopes:     scopes,
-		ExpiresAt:  pgtype.Timestamptz{Time: time.Now().Add(ttl), Valid: true},
+		ExpiresAt:  expiresAt,
 		MintedBy:   nilIfEmpty(mintedBy),
 	})
 	if err != nil {
@@ -290,7 +313,7 @@ func (s *Service) mint(w http.ResponseWriter, r *http.Request, owner, mintedBy, 
 			Name:       row.Name,
 			KeyPrefix:  row.KeyPrefix,
 			Scopes:     row.Scopes,
-			ExpiresAt:  row.ExpiresAt.Time,
+			ExpiresAt:  timePtr(row.ExpiresAt),
 		}
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -405,6 +428,13 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func timePtr(t pgtype.Timestamptz) *time.Time {
+	if !t.Valid {
+		return nil
+	}
+	return &t.Time
 }
 
 func nilIfEmpty(v string) *string {

@@ -1,13 +1,14 @@
 "use client";
 
+import { BookmarkIcon } from "./BookmarkButton";
+import { BOOKMARK_NAVIGATION } from "@/lib/catalog-cache";
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { getAggregates, getMe } from "@/lib/arti";
+import { getAggregates, getMeShared } from "@/lib/arti";
 import { ATTACHMENTS_KEY } from "@/lib/catalog";
 import { catalogURL, useOpenSearch, useStickyFilter } from "@/lib/catalog-nav";
 import type { AggregatesResponse, Me } from "@/lib/types";
-import NewMenu from "./NewMenu";
 import SideNavSettings from "./SideNavSettings";
 import { SearchIcon } from "./SearchIcon";
 
@@ -226,7 +227,7 @@ export default function SideNavSearch() {
   const [me, setMe] = useState<Me | null>(null);
   useEffect(() => {
     let live = true;
-    getMe()
+    getMeShared()
       .then((m) => {
         if (live) setMe(m);
       })
@@ -273,7 +274,14 @@ export default function SideNavSearch() {
     const idx = parts.indexOf(token);
     if (idx >= 0) parts.splice(idx, 1);
     else parts.push(token);
-    navigate({ q: parts.length > 0 ? parts.join(" ") : null });
+    const params = { q: parts.length > 0 ? parts.join(" ") : null };
+    if (token === "bookmarked:me" && onCatalog) {
+      const event = new CustomEvent(BOOKMARK_NAVIGATION, {
+        detail: catalogURL(sp, current, params), cancelable: true,
+      });
+      if (!window.dispatchEvent(event)) return;
+    }
+    navigate(params);
   };
 
   // Tri-state for scope/label chips. The negated form is the same token with
@@ -301,7 +309,7 @@ export default function SideNavSearch() {
 
   return (
     <div className="space-y-5 text-sm">
-      {/* Search / Apps / New / Settings are one group of rail links — same
+      {/* Search / Apps / Settings are one group of rail links — same
           type scale, leading icon, and a row rhythm tighter than the section
           gap but still breathing.
           The pl-2 puts each row's 12px icon on the same vertical centerline as
@@ -333,8 +341,6 @@ export default function SideNavSearch() {
           <AppsIcon className="h-3 w-3 shrink-0" />
           Apps
         </Link>
-
-        <NewMenu />
 
         <SideNavSettings />
       </nav>
@@ -420,6 +426,7 @@ export default function SideNavSearch() {
                   <button
                     type="button"
                     onClick={() => toggleToken(token)}
+                    aria-pressed={active}
                     title={token}
                     className={
                       "rounded-md px-2.5 py-0.5 text-[11px] transition " +
@@ -428,7 +435,7 @@ export default function SideNavSearch() {
                         : "border border-neutral-200 text-neutral-600 hover:bg-neutral-50")
                     }
                   >
-                    🔖 Bookmarked
+                    <span className="inline-flex items-center gap-1"><BookmarkIcon filled={active} /> Bookmarked</span>
                   </button>
                 );
               })()

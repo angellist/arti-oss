@@ -4,9 +4,9 @@ INSERT INTO artifacts (
     title, description, content_type,
     inline_content, blob_ref, sha256, size_bytes,
     creator, scope, scopes, labels, metadata, allowed_access, allowed_write,
-    comments_enabled, written_via, written_via_name, map_id, asserted_by
+    comments_enabled, written_via, written_via_name, write_origin, map_id, asserted_by
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21,
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22,
     sqlc.narg('map_id')::uuid, sqlc.narg('asserted_by')
 )
 RETURNING *;
@@ -20,6 +20,12 @@ WHERE named_slug = $1 AND version = $2 AND deleted_at IS NULL;
 
 -- name: GetLatestArtifactBySlug :one
 SELECT * FROM artifacts
+WHERE named_slug = $1 AND deleted_at IS NULL
+ORDER BY version DESC
+LIMIT 1;
+
+-- name: GetLatestArtifactIDBySlug :one
+SELECT artifact_id FROM artifacts
 WHERE named_slug = $1 AND deleted_at IS NULL
 ORDER BY version DESC
 LIMIT 1;
@@ -55,15 +61,6 @@ FROM artifacts WHERE named_slug = $1;
 SELECT * FROM artifacts
 WHERE named_slug = $1 AND deleted_at IS NULL
 ORDER BY version DESC;
-
--- GetArtifactsByIDs — batch fetch by a set of IDs, used by the OpenSearch
--- search path to hydrate full rows from Postgres after BM25 ranking. Ordering
--- is not significant (the caller re-orders by the OpenSearch hit order).
--- Defined as a sqlc query rather than a hand-written `SELECT *` + RowToStructByPos
--- so the column list stays in sync with the sqlc.Artifact struct via codegen.
---
--- name: GetArtifactsByIDs :many
-SELECT * FROM artifacts WHERE artifact_id = ANY(sqlc.arg(ids)::uuid[]);
 
 -- name: SoftDeleteArtifact :execrows
 UPDATE artifacts SET deleted_at = now()
@@ -143,13 +140,13 @@ SELECT * FROM artifacts
 WHERE named_slug = sqlc.arg(named_slug)
   AND deleted_at IS NULL
   AND (
-    creator = sqlc.arg(caller)
+    lower(creator) = lower(sqlc.arg(caller))
     OR allowed_access && sqlc.arg(caller_groups)::text[]
     OR EXISTS (
       SELECT 1 FROM unnest(allowed_access) p
       WHERE p = '*'
          OR lower(p) = lower(sqlc.arg(caller))
-         OR lower(sqlc.arg(caller)) LIKE lower(translate(replace(replace(p, '%', '\%'), '_', '\_'), '*?', '%_')) ESCAPE '\'
+         OR lower(sqlc.arg(caller)) LIKE lower(translate(replace(replace(replace(p, '\', '\\'), '%', '\%'), '_', '\_'), '*?', '%_')) ESCAPE '\'
     )
   )
 ORDER BY version DESC

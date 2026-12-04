@@ -14,6 +14,7 @@ import (
 //	arti owner my-doc                            # who owns it
 //	arti owner my-doc --to alice@example.com     # hand it over
 //	arti owner my-doc --to alice@… --no-keep-access
+//	arti owner my-doc --to alice@… --no-notify   # admin only: skip the DM
 //
 // Transferring grants the new owner read access on every version, so they are
 // never locked out of what they now own, and grants the outgoing owner read and
@@ -25,6 +26,7 @@ type OwnerCmd struct {
 	// hand-off silently costs the outgoing owner write on a document they may
 	// still be working in. Default on for that reason; it only ever adds.
 	KeepAccess bool `name:"keep-access" negatable:"" default:"true" help:"also grant the outgoing owner read and write"`
+	Notify     bool `name:"notify" negatable:"" default:"true" help:"DM the new owner (--no-notify is admin only)"`
 }
 
 func (o *OwnerCmd) Run(cli *CLI) error {
@@ -51,7 +53,7 @@ func (o *OwnerCmd) Run(cli *CLI) error {
 		PreviousOwner string `json:"previous_owner"`
 	}
 	if err := c.DoJSON("POST", "/api/artifacts/by-slug/"+url.PathEscape(o.Slug)+"/owner",
-		map[string]any{"owner": o.To, "keep_access": o.KeepAccess}, &resp); err != nil {
+		map[string]any{"owner": o.To, "keep_access": o.KeepAccess, "notify": o.Notify}, &resp); err != nil {
 		return err
 	}
 	fmt.Fprintf(stderr(), "owner: %s (was %s)\n", resp.Owner, resp.PreviousOwner)

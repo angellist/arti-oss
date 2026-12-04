@@ -3,7 +3,7 @@
 import { Suspense, useEffect, useRef, useState } from "react";
 import { usePathname } from "next/navigation";
 import Link from "next/link";
-import { getMe } from "@/lib/arti";
+import { getMeShared } from "@/lib/arti";
 import type { Me } from "@/lib/types";
 import { useRailMode } from "@/lib/rail-context";
 import SideNavSearch from "./SideNavSearch";
@@ -12,6 +12,7 @@ import SideNavHelp from "./SideNavHelp";
 import SideNavSettings from "./SideNavSettings";
 import SideNavAccount from "./SideNavAccount";
 import SideNavCompact from "./SideNavCompact";
+import NewMenu from "./NewMenu";
 import UploadButton from "./UploadButton";
 
 const COLLAPSE_KEY = "arti.rail.collapsed";
@@ -93,7 +94,7 @@ export default function SideNav() {
 
   useEffect(() => {
     setCollapsed(readInitialCollapsed());
-    getMe().then(setMe).catch(() => setMe(null));
+    getMeShared().then(setMe).catch(() => setMe(null));
   }, []);
 
   // Switch the stored width whenever the rail mode changes (e.g. user
@@ -190,15 +191,18 @@ export default function SideNav() {
             arti
           </span>
         </Link>
-        <button
-          type="button"
-          onClick={() => setMobileOpen((o) => !o)}
-          aria-label={mobileOpen ? "close navigation" : "open navigation"}
-          aria-expanded={mobileOpen}
-          className="rounded p-2 text-neutral-600 hover:bg-neutral-100"
-        >
-          {mobileOpen ? <CloseIcon /> : <HamburgerIcon />}
-        </button>
+        <div className="flex items-center gap-1">
+          <NewMenu variant="header" />
+          <button
+            type="button"
+            onClick={() => setMobileOpen((o) => !o)}
+            aria-label={mobileOpen ? "close navigation" : "open navigation"}
+            aria-expanded={mobileOpen}
+            className="rounded p-2 text-neutral-600 hover:bg-neutral-100"
+          >
+            {mobileOpen ? <CloseIcon /> : <HamburgerIcon />}
+          </button>
+        </div>
       </div>
       {mobileOpen ? (
         <>
@@ -217,9 +221,6 @@ export default function SideNav() {
               // params (no pathname change), so usePathname alone
               // wouldn't catch them.
               const t = e.target as HTMLElement;
-              // A submenu trigger (NEW) is the exception: closing the drawer
-              // unmounts its menu before any item can be tapped.
-              if (t.closest('[aria-haspopup="menu"]')) return;
               if (t.closest("a, button")) setMobileOpen(false);
             }}
           >
@@ -268,14 +269,17 @@ export default function SideNav() {
               arti
             </span>
           </Link>
-          <button
-            type="button"
-            onClick={toggle}
-            aria-label="collapse navigation"
-            className="rounded p-1 text-neutral-500 hover:bg-neutral-100"
-          >
-            <CollapseIcon expanded={true} />
-          </button>
+          <div className="flex items-center gap-1">
+            <NewMenu variant="header" />
+            <button
+              type="button"
+              onClick={toggle}
+              aria-label="collapse navigation"
+              className="rounded p-1 text-neutral-500 hover:bg-neutral-100"
+            >
+              <CollapseIcon expanded={true} />
+            </button>
+          </div>
         </div>
         {railBody}
         <div

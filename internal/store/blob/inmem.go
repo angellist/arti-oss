@@ -27,17 +27,13 @@ func NewInMemory() *InMemory {
 	return &InMemory{objects: make(map[string]inmemObject)}
 }
 
-// Put implements [Store.Put]. Buffers fully (acceptable for tests).
-func (s *InMemory) Put(_ context.Context, key string, r io.Reader, opts PutOpts) (PutResult, error) {
-	data, err := io.ReadAll(r)
-	if err != nil {
-		return PutResult{}, err
-	}
+// Put implements [Store.Put].
+func (s *InMemory) Put(_ context.Context, key string, data []byte, opts PutOpts) (PutResult, error) {
 	sum := sha256.Sum256(data)
 	shaHex := hex.EncodeToString(sum[:])
 
 	obj := inmemObject{
-		data: data,
+		data: bytes.Clone(data),
 		info: ObjectInfo{
 			Key:          key,
 			Size:         int64(len(data)),

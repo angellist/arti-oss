@@ -17,6 +17,27 @@ import (
 // keeps `s>=500` in the access log meaning "the server broke".
 const StatusClientClosedRequest = 499
 
+type streamErrorKey struct{}
+
+// StreamError records a handler's streaming failure after headers may have
+// been sent. It is read by the access logger after the handler returns.
+type StreamError struct {
+	Err error
+}
+
+// WithStreamError installs a per-request streaming error annotation.
+func WithStreamError(ctx context.Context) (context.Context, *StreamError) {
+	result := &StreamError{}
+	return context.WithValue(ctx, streamErrorKey{}, result), result
+}
+
+// RecordStreamError annotates a streaming failure without changing the wire status.
+func RecordStreamError(ctx context.Context, err error) {
+	if result, ok := ctx.Value(streamErrorKey{}).(*StreamError); ok {
+		result.Err = err
+	}
+}
+
 // ClientGone reports whether err means the caller simply left — a browser
 // navigating away, or React unmounting a component whose fetch is in flight.
 // Such a request cancels its context, so the in-flight query fails with

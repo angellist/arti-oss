@@ -1,9 +1,67 @@
 package mcpclient
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 )
+
+func TestCallToolTimings(t *testing.T) {
+	for _, failInit := range []bool{false, true} {
+		name := "success"
+		if failInit {
+			name = "initialize fails"
+		}
+		t.Run(name, func(t *testing.T) {
+			const initializeDelay = 10 * time.Millisecond
+			const notificationDelay = 20 * time.Millisecond
+			const toolDelay = 30 * time.Millisecond
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req rpcRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					return
+				}
+				switch req.Method {
+				case "initialize":
+					time.Sleep(initializeDelay)
+					if failInit {
+						w.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+					w.Header().Set("Mcp-Session-Id", "test-session")
+					_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{}}`))
+				case "notifications/initialized":
+					time.Sleep(notificationDelay)
+					w.WriteHeader(http.StatusAccepted)
+				case "tools/call":
+					if failInit {
+						t.Error("tools/call ran after failed initialize")
+					}
+					time.Sleep(toolDelay)
+					_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{}}`))
+				default:
+					t.Errorf("unexpected method %q", req.Method)
+				}
+			}))
+			defer srv.Close()
+
+			_, timings, err := New().CallTool(context.Background(), srv.URL, "", "query", nil, "")
+			if failInit {
+				if err != ErrUnauthorized || timings.Initialize < initializeDelay || timings.ToolCall != 0 {
+					t.Fatalf("failed initialize: got timings %+v, error %v", timings, err)
+				}
+				return
+			}
+			if err != nil || timings.Initialize < initializeDelay+notificationDelay || timings.ToolCall < toolDelay {
+				t.Fatalf("successful call: got timings %+v, error %v", timings, err)
+			}
+		})
+	}
+}
 
 // On a stateful SSE stream the server may interleave notifications/other
 // messages; parseRPC must return the payload whose id matches the request, not

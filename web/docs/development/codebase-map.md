@@ -126,6 +126,7 @@ API; `token.go` / `selfupdate.go` handle the cached token and the
 | `internal/mdtext` | The server's markdown configuration, kept in step with the viewer's (`web/lib/markdown.tsx`). |
 | `internal/paging` | The page bounds every list endpoint shares (default 50, max 500). |
 | `internal/pkgzip` | PACKAGE zip handling — builds the per-entry manifest (path/size/SHA256) on upload, reads single entries on fetch, detects the entry point, skips macOS metadata junk. |
+| `internal/writeorigin` | Declared write provenance — parses the `X-Arti-Write-Origin` header (and the `write_origin` body/tool field) into a capped, normalized record stamped on each artifact version. Unverified by design: recorded and displayed, never consulted for access. See [Write provenance](../architecture/write-provenance.md). |
 | `internal/store/pgstore` | The Postgres read/write surface. Composes the `gen/sqlc` queries with a `blob.Store`, applies the inline-vs-S3 policy (TEXT ≤ 64 KiB inline; everything else an S3 blob with a `blob_ref`), and resolves access control (groups, roles, negations). See [Data model](../architecture/data-model.md). |
 | `internal/store/blob` | The `blob.Store` interface + an S3 implementation (`minio-go`, for AWS S3 or RustFS) and an in-memory one for tests. Bytes only; metadata lives in Postgres. |
 | `internal/store/opensearch` | The optional OpenSearch client: index setup (`EnsureIndex`), sync-on-write indexing, full-text search. A nil client means "use the Postgres fallback". See [OpenSearch](../operations/opensearch.md). |

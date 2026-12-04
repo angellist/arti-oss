@@ -74,14 +74,16 @@ const ICONS: Record<NewKind, (p: { className?: string }) => React.ReactElement> 
 
 const ORDER: NewKind[] = ["text", "diagram"];
 
-// NewMenu is the rail's authoring entry point: NEW, revealing the kinds arti can
+// The panel's w-48, for right-aligning it under the header trigger.
+const PANEL_WIDTH = 192;
+
+// NewMenu is the rail's authoring entry point, revealing the kinds arti can
 // create in the browser plus Upload, which opens the shared upload modal.
-//
-// Opens on hover AND on click/Enter: hover alone is unreachable by keyboard and
-// unusable on touch.
-// `compact` renders the trigger as the collapsed rail's accent tile, with the
-// panel opening to its right.
-export default function NewMenu({ compact = false }: { compact?: boolean }) {
+// `header` is the plus button beside the rail's collapse toggle and opens on
+// click only; `compact` is the collapsed rail's accent tile and also opens on
+// hover, since a tile has no hover conflict with neighbours.
+export default function NewMenu({ variant }: { variant: "header" | "compact" }) {
+  const compact = variant === "compact";
   const { open: openUpload } = useUpload();
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -96,12 +98,12 @@ export default function NewMenu({ compact = false }: { compact?: boolean }) {
   // the panel would otherwise snap the menu shut mid-travel.
   const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Drops BELOW the trigger, indented under its label, so it reads as NEW's own
-  // submenu instead of floating off to the right of the rail.
+  // The compact panel opens to the tile's right; the header panel drops below
+  // its trigger, right-aligned so it stays over the rail rather than the page.
   const place = useCallback(() => {
     const r = triggerRef.current?.getBoundingClientRect();
     if (!r) return;
-    setPos(compact ? { top: r.top, left: r.right + 8 } : { top: r.bottom + 6, left: r.left + 14 });
+    setPos(compact ? { top: r.top, left: r.right + 8 } : { top: r.bottom + 6, left: Math.max(8, r.right - PANEL_WIDTH) });
   }, [compact]);
 
   const cancelClose = () => {
@@ -157,8 +159,7 @@ export default function NewMenu({ compact = false }: { compact?: boolean }) {
         // overflow-x-hidden can't clip it (it did — the panel showed as a ~12px
         // sliver). Overlays the chips below rather than pushing them around.
         style={{ top: pos.top, left: pos.left }}
-        onMouseEnter={cancelClose}
-        onMouseLeave={scheduleClose}
+        {...(compact ? { onMouseEnter: cancelClose, onMouseLeave: scheduleClose } : {})}
         className="fixed z-50 w-48 rounded-md border border-neutral-200 bg-white py-1 shadow-lg"
       >
         {ORDER.map((kind) => {
@@ -192,31 +193,24 @@ export default function NewMenu({ compact = false }: { compact?: boolean }) {
     ) : null;
 
   return (
-    <div ref={wrapRef} onMouseEnter={openNow} onMouseLeave={scheduleClose}>
+    // flex: as a plain block the wrapper gains line-box descent and nudges the
+    // header trigger out of line with the collapse toggle beside it.
+    <div ref={wrapRef} className="flex" {...(compact ? { onMouseEnter: openNow, onMouseLeave: scheduleClose } : {})}>
       <button
         ref={triggerRef}
         type="button"
         onClick={() => (open ? setOpen(false) : openNow())}
         aria-haspopup="menu"
         aria-expanded={open}
-        aria-label={compact ? "New" : undefined}
+        aria-label="New"
         className={
           compact
             ? railTileClass({ accent: true })
-            : "flex w-full items-center gap-1.5 text-[10px] font-semibold uppercase tracking-widest text-neutral-400 transition hover:text-neutral-600"
+            : "rounded p-1 text-neutral-500 hover:bg-neutral-100"
         }
       >
-        {compact ? (
-          <>
-            <PlusIcon className="h-4 w-4" />
-            {!open && <RailTip>New</RailTip>}
-          </>
-        ) : (
-          <>
-            <PlusIcon className="h-3 w-3 shrink-0" />
-            New
-          </>
-        )}
+        <PlusIcon className="h-4 w-4" />
+        {compact && !open && <RailTip>New</RailTip>}
       </button>
 
       {typeof document === "undefined" ? panel : panel && createPortal(panel, document.body)}

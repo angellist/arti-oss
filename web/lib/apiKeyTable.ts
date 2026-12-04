@@ -17,7 +17,7 @@ export type SortDir = "asc" | "desc";
 
 export function keyStatus(k: ApiKey, now: Date = new Date()): KeyStatus {
   if (k.revoked_at) return "Revoked";
-  if (new Date(k.expires_at) < now) return "Expired";
+  if (k.expires_at !== null && new Date(k.expires_at) < now) return "Expired";
   return "Active";
 }
 
@@ -68,7 +68,7 @@ function sortValue(k: ApiKey, key: SortKey, m: KeyMetrics, now: Date): SortValue
     case "created":
       return time(k.created_at);
     case "expires":
-      return time(k.expires_at);
+      return k.expires_at === null ? Number.MAX_SAFE_INTEGER : time(k.expires_at);
     case "last_used":
       return time(k.last_used_at);
     case "sources":

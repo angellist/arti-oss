@@ -18,6 +18,7 @@ import (
 	sqlc "github.com/angellist/arti-oss/gen/sqlc"
 	"github.com/angellist/arti-oss/internal/auth"
 	"github.com/angellist/arti-oss/internal/store/pgstore"
+	"github.com/angellist/arti-oss/internal/writeorigin"
 )
 
 // MapEntryDTO is one entry as the API reports it.
@@ -200,8 +201,13 @@ func (s *Service) putMapVersion(ctx context.Context, slug, caller string, spec m
 		AllowedWrite:  spec.Write,
 		InheritAccess: spec.InheritAccess,
 		InheritWrite:  spec.InheritWrite,
-		MapID:         spec.MapID,
-		CheckAccess:   s.mapWriteCheck(slug, spec.MapID, caller, writeAuth),
+		// A map write mints a version like any other, so it carries the
+		// declared origin too — and map writes are the most agent-driven
+		// traffic arti takes. Header-only here: map_put has no per-entry
+		// provenance argument, and a lease claim is a connection-level act.
+		WriteOrigin: writeorigin.FromContext(ctx).JSON(),
+		MapID:       spec.MapID,
+		CheckAccess: s.mapWriteCheck(slug, spec.MapID, caller, writeAuth),
 	})
 }
 
@@ -229,8 +235,12 @@ func (s *Service) mapWriteCheck(slug string, mapID pgtype.UUID, caller string, a
 func (s *Service) mapStats(ctx context.Context, mapID pgtype.UUID) MapStatsDTO {
 	st, err := s.store.MapStats(ctx, mapID)
 	if err != nil {
-		return MapStatsDTO{MaxKeys: pgstore.MapMaxKeysPerSlug, MaxBytes: pgstore.MapMaxBytesPerSlug}
+		return mapStatsDTO(pgstore.MapStats{})
 	}
+	return mapStatsDTO(st)
+}
+
+func mapStatsDTO(st pgstore.MapStats) MapStatsDTO {
 	return MapStatsDTO{
 		Keys: st.Keys, Bytes: st.Bytes,
 		MaxKeys: pgstore.MapMaxKeysPerSlug, MaxBytes: pgstore.MapMaxBytesPerSlug,
@@ -556,7 +566,7 @@ func (s *Service) MapPut(ctx context.Context, slug string, req MapPutRequest, ca
 	if err != nil {
 		return MapPutResponse{}, false, err
 	}
-	results, err := s.store.MapPut(ctx, slug, row.MapID, writes, caller, s.mapWriteCheck(slug, row.MapID, caller, writeAuth))
+	results, stats, err := s.store.MapPut(ctx, slug, row.MapID, writes, caller, s.mapWriteCheck(slug, row.MapID, caller, writeAuth))
 	if err != nil {
 		return MapPutResponse{}, false, err
 	}
@@ -576,7 +586,7 @@ func (s *Service) MapPut(ctx context.Context, slug string, req MapPutRequest, ca
 		}
 		out.Results = append(out.Results, dto)
 	}
-	out.Stats = s.mapStats(ctx, row.MapID)
+	out.Stats = mapStatsDTO(stats)
 	return out, anyConflict, nil
 }
 

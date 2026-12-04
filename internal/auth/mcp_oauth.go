@@ -113,6 +113,11 @@ func (cfg MCPOAuthConfig) allowCaller(r *http.Request, caller mcpCaller) *oauthE
 	if !IsAllowed(caller.Email) {
 		return &oauthErr{http.StatusForbidden, "access_denied", "email domain not allowed"}
 	}
+	if use, blocked, err := newAtClosedDomain(r.Context(), caller.Email); err != nil {
+		return &oauthErr{http.StatusServiceUnavailable, "temporarily_unavailable", "could not check the account"}
+	} else if blocked {
+		return &oauthErr{http.StatusForbidden, "access_denied", closedDomainMessage(caller.Email, use)}
+	}
 	if caller.FromProxy && !passesGroupGate(caller.Email, splitGroups(r.Header.Get(IngressGroupsHeader)), cfg.RequiredGroups) {
 		return &oauthErr{http.StatusForbidden, "access_denied", "user not in a required group"}
 	}

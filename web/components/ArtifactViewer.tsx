@@ -32,6 +32,7 @@ import { isDiagramContentType } from "@/lib/diagram";
 import { useExternalLinkMessage } from "@/lib/useExternalLinkMessage";
 import { useAppConsentMessage } from "@/lib/useAppConsentMessage";
 import { useDictationBridge } from "@/lib/useDictationBridge";
+import { useFramePermalinkMessage } from "@/lib/useFramePermalinkMessage";
 import ViewTracker from "./ViewTracker";
 import BookmarkButton from "./BookmarkButton";
 import { useUpload } from "@/lib/upload-context";
@@ -669,6 +670,7 @@ function RenderedBody({ body, ct, src, allowPopups, docKey, zoom = 1 }: { body: 
   useExternalLinkMessage(iframeRef);
   useAppConsentMessage(iframeRef);
   useDictationBridge(iframeRef);
+  useFramePermalinkMessage(iframeRef);
   if (isMarkdown(ct)) return <MarkdownBody body={body} docKey={docKey} />;
   if (isHTML(ct)) {
     // When `src` is provided (a single HTML file inside a PACKAGE, or a
@@ -821,12 +823,15 @@ export default function ArtifactViewer({
   manifest,
   fullHref,
   me,
+  openAccess = false,
 }: {
   info: ArtifactInfo;
   body?: string;
   manifest?: PackageManifest;
   fullHref?: string;
   me?: Me;
+  // Open the access dialog on load (?access=1).
+  openAccess?: boolean;
 }) {
   const { width, setWidth, textSize, setTextSize, original, setOriginal } = useViewerPrefs();
   // Multiplier the rendered body's font-sizes are calc()'d against, published
@@ -1298,6 +1303,7 @@ export default function ArtifactViewer({
                   // surviving recipient plus the new slug would transfer the
                   // wrong document, and that cannot be undone.
                   key={info.artifact_id}
+                  defaultOpen={openAccess}
                   artifactID={info.artifact_id}
                   access={info.allowed_access}
                   write={info.allowed_write}

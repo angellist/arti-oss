@@ -194,6 +194,7 @@ type Service struct {
 	arti      ArtiTools      // may be nil (arti calls fall back to OBO)
 	logger    *slog.Logger
 	rejects   rejectSampler
+	manifests manifestCache
 
 	maxTimeout time.Duration // cap on a call's requested timeout_ms
 	inflight   chan struct{} // upstream calls in progress; nil = unbounded
@@ -627,7 +628,7 @@ func (s *Service) handleMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 3. Enforce the app's tool allowlist (read fresh from the manifest).
+	// 3. Enforce the app version's manifest tool allowlist.
 	man, err := s.readManifest(r.Context(), row)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -698,6 +699,7 @@ func (s *Service) handleMCP(w http.ResponseWriter, r *http.Request) {
 			"tool "+req.Server+"/"+req.Tool+" is not in this arti's allowlist for server "+req.Server)
 		return
 	}
+	toolAudit := audit.ToolCall{Name: req.Tool, Server: req.Server, Outcome: "allowed"}
 
 	// 6. Built-in completion (the `llm` server, Auth:"service") — dispatched
 	// in-process to the Anthropic Messages API with arti's service key. No OBO,
@@ -714,7 +716,14 @@ func (s *Service) handleMCP(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotImplemented, "server "+req.Server+" needs the llm service, which is not configured on this arti")
 			return
 		}
+		start := time.Now()
 		result, status, errBody := s.completer.RunCompletion(ctx, email, req.AppID, req.Arguments)
+		callMS := time.Since(start).Milliseconds()
+		toolAudit.ToolCallMS = &callMS
+		if status != 0 {
+			toolAudit.Outcome = audit.Outcome(status)
+		}
+		audit.From(ctx).AddTool(toolAudit)
 		w.Header().Set("Content-Type", "application/json")
 		if status != 0 {
 			w.WriteHeader(status)
@@ -766,7 +775,18 @@ func (s *Service) handleMCP(w http.ResponseWriter, r *http.Request) {
 	if row.NamedSlug != nil && *row.NamedSlug != "" {
 		consumer = "arti:" + *row.NamedSlug
 	}
-	result, callErr := s.mcp.CallTool(ctx, sc.ResourceURL, bearer, req.Tool, req.Arguments, consumer)
+	result, timings, callErr := s.mcp.CallTool(ctx, sc.ResourceURL, bearer, req.Tool, req.Arguments, consumer)
+	initializeMS := timings.Initialize.Milliseconds()
+	toolAudit.InitializeMS = &initializeMS
+	if timings.ToolCall != 0 {
+		callMS := timings.ToolCall.Milliseconds()
+		toolAudit.ToolCallMS = &callMS
+	}
+	status := http.StatusOK
+	defer func() {
+		toolAudit.Outcome = audit.Outcome(status)
+		audit.From(ctx).AddTool(toolAudit)
+	}()
 	if errors.Is(callErr, mcpclient.ErrUnauthorized) {
 		// A 401 only means "re-consent" for oauth (OBO) servers — the stored
 		// token expired/was revoked. For auth:"none" servers (e.g. arti-self) a
@@ -774,38 +794,40 @@ func (s *Service) handleMCP(w http.ResponseWriter, r *http.Request) {
 		// can fix, so surface it as an upstream error instead of looping the
 		// user through a meaningless authorize flow.
 		if sc.Auth == "oauth" && s.tokens != nil {
-			s.writeAuthRequired(w, r.Context(), email, sc)
+			status = s.writeAuthRequired(w, r.Context(), email, sc)
 			return
 		}
-		writeUpstreamCode(w, upstreamFailStatus, "upstream_error", req.Server, req.Tool,
+		status = upstreamFailStatus
+		writeUpstreamCode(w, status, "upstream_error", req.Server, req.Tool,
 			"upstream rejected the call (401) for server "+req.Server)
 		return
 	}
 	if callErr != nil {
-		s.writeUpstreamErr(w, r, req.Server, req.Tool, timeout, callErr)
+		status = s.writeUpstreamErr(w, r, req.Server, req.Tool, timeout, callErr)
 		return
 	}
 	if len(result) == 0 {
 		result = json.RawMessage(`{}`)
 	}
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
+	w.WriteHeader(status)
 	_, _ = w.Write(result)
 }
 
 // writeAuthRequired returns 401 with an authorize_url; the page's shim opens it
 // (the OAuth consent), then retries the tool call.
-func (s *Service) writeAuthRequired(w http.ResponseWriter, ctx context.Context, email string, sc ServerConfig) {
+func (s *Service) writeAuthRequired(w http.ResponseWriter, ctx context.Context, email string, sc ServerConfig) int {
 	authURL, err := s.tokens.AuthorizeURL(ctx, email, sc)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "authorize url: "+err.Error())
-		return
+		return http.StatusInternalServerError
 	}
 	writeJSON(w, http.StatusUnauthorized, map[string]any{
 		"error":         "authorization_required",
 		"server":        sc.Name,
 		"authorize_url": authURL,
 	})
+	return http.StatusUnauthorized
 }
 
 // ─── manifest ────────────────────────────────────────────────────────
@@ -829,6 +851,10 @@ func (m manifest) allows(server, tool string) bool {
 }
 
 func (s *Service) readManifest(ctx context.Context, row sqlc.Artifact) (manifest, error) {
+	id := pgstore.UUIDFromPG(row.ArtifactID)
+	if m, ok := s.manifests.get(id); ok {
+		return m, nil
+	}
 	rc, err := s.art.Content(ctx, row)
 	if err != nil {
 		return manifest{}, errBadRequest("read app bytes: " + err.Error())
@@ -846,6 +872,7 @@ func (s *Service) readManifest(ctx context.Context, row sqlc.Artifact) (manifest
 	if err := json.Unmarshal(body, &m); err != nil {
 		return manifest{}, errBadRequest("bad " + ManifestPath + ": " + err.Error())
 	}
+	s.manifests.put(id, m)
 	return m, nil
 }
 
@@ -920,10 +947,10 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 // how one slow query became three. "upstream_response_too_large": the fix is a
 // smaller page. "tool_error": a JSON-RPC error object, the tool itself
 // refused, so a retry cannot help. Anything else is "upstream_error".
-func (s *Service) writeUpstreamErr(w http.ResponseWriter, r *http.Request, server, tool string, timeout time.Duration, err error) {
+func (s *Service) writeUpstreamErr(w http.ResponseWriter, r *http.Request, server, tool string, timeout time.Duration, err error) int {
 	if httperr.ClientGone(r, err) {
 		w.WriteHeader(httperr.StatusClientClosedRequest)
-		return
+		return httperr.StatusClientClosedRequest
 	}
 	s.logger.Error("apps proxy: upstream failed",
 		"server", server, "tool", tool, "timeout", timeout, "err", err)
@@ -944,6 +971,7 @@ func (s *Service) writeUpstreamErr(w http.ResponseWriter, r *http.Request, serve
 	default:
 		writeUpstreamCode(w, upstreamFailStatus, "upstream_error", server, tool, "upstream: "+err.Error())
 	}
+	return upstreamFailStatus
 }
 
 // writeInProcessErr answers a failed in-process arti tool call. A deadline is

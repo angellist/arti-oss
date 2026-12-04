@@ -166,3 +166,22 @@ func TestMergeFilters_Owner(t *testing.T) {
 		t.Fatalf("owner=%v creator=%v rest=%q", in.Owner, in.Creator, rest)
 	}
 }
+
+func TestMergeFilters_Access(t *testing.T) {
+	filters, negated, rest := parseQuery("access:svc@sa.arti.invalid memory -access:x@y.z")
+	var in pgstore.ListInput
+	mergeFilters(&in, filters, negated)
+	if in.Access == nil || *in.Access != "svc@sa.arti.invalid" || in.Creator != nil || in.Owner != nil {
+		t.Fatalf("access=%v creator=%v owner=%v", in.Access, in.Creator, in.Owner)
+	}
+	if rest != "memory -access:x@y.z" {
+		t.Fatalf("rest=%q; -access: is not negatable and must stay free text", rest)
+	}
+
+	explicit := "param@sa.arti.invalid"
+	in = pgstore.ListInput{Access: &explicit}
+	mergeFilters(&in, filters, negated)
+	if *in.Access != explicit {
+		t.Fatalf("an explicit access param must win over the token; got %q", *in.Access)
+	}
+}

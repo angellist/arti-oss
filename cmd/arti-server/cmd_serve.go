@@ -29,6 +29,7 @@ import (
 	"github.com/angellist/arti-oss/internal/artifacts"
 	"github.com/angellist/arti-oss/internal/audit"
 	"github.com/angellist/arti-oss/internal/auth"
+	"github.com/angellist/arti-oss/internal/cataloglog"
 	"github.com/angellist/arti-oss/internal/comments"
 	"github.com/angellist/arti-oss/internal/config"
 	"github.com/angellist/arti-oss/internal/credusage"
@@ -46,6 +47,7 @@ import (
 	"github.com/angellist/arti-oss/internal/store/blob"
 	"github.com/angellist/arti-oss/internal/store/opensearch"
 	"github.com/angellist/arti-oss/internal/store/pgstore"
+	"github.com/angellist/arti-oss/internal/writeorigin"
 )
 
 // ServeCmd is the `arti-server serve` subcommand. All configuration comes
@@ -139,6 +141,7 @@ func (*ServeCmd) Run(_ *kong.Context) error {
 	}
 
 	svc := artifacts.NewService(pgstoreInst, cfg.Server.BaseURL, osClient, osIndexer)
+	svc.SetSessionURLTemplates(cfg.WriteOrigin.SessionURLTemplates)
 	signer := auth.NewJWTSigner([]byte(cfg.Auth.SigningKey))
 	pairs := auth.NewInMemPairStore()
 
@@ -151,6 +154,8 @@ func (*ServeCmd) Run(_ *kong.Context) error {
 	auth.SetDeactivationCheck(pgstoreInst.IsDeactivated)
 	auth.SetAccountCheck(pgstoreInst.Account)
 	auth.SetAcceptedDomains(cfg.Auth.AcceptedDomains)
+	auth.SetClosedDomains(cfg.Auth.ClosedDomains)
+	auth.SetKnownUserCheck(pgstoreInst.KnownUser)
 	pgstoreInst.SetOrgDomains(func() []string { return append(auth.AllowedEmails(), auth.AcceptedDomains()...) })
 
 	auth.SetAdminEmails(cfg.Admin.Emails)
@@ -328,6 +333,7 @@ func (*ServeCmd) Run(_ *kong.Context) error {
 	if ch := cfg.Notifications.AccessRequestChannel; ch != "" && notifier != nil {
 		accessRequests.Post = func(ctx context.Context, text string) error { return notifier.PostToChannel(ctx, ch, text) }
 	}
+	logger.Info("closed domains", "domains", auth.ClosedDomains())
 	logger.Info("access requests", "domains", auth.AcceptedDomains(), "slack_announce", accessRequests.Post != nil)
 
 	switch cfg.Auth.Mode {
@@ -658,6 +664,14 @@ func (*ServeCmd) Run(_ *kong.Context) error {
 		// what the access log above needs handed back to it.
 		r.Use(captureLogIdent)
 		r.Use(credRecorder.Middleware)
+		// Parses X-Arti-Write-Origin into the request context on writes, so
+		// every write route below — REST, MCP (one POST /mcp), the CLI —
+		// records what produced it without threading a parameter through
+		// each handler. Declared data only: it is stored and displayed,
+		// never consulted by an access check, so its position relative to
+		// auth carries no authority. It sits after auth purely so the
+		// access log and the credential recorder keep their ordering.
+		r.Use(writeorigin.Middleware)
 		r.Post("/auth/device/revoke", auth.DeviceRevokeHandler(devCfg))
 		artifacts.Mount(r, svc)
 		artifacts.MountShareAdmin(r, svc, ipRateLimiter(cfg.Share.MintRPM))
@@ -698,6 +712,7 @@ func (*ServeCmd) Run(_ *kong.Context) error {
 		r.Use(auth.EnforceUploadScope(pgstoreInst, int64(cfg.Auth.Device.MaxUploadBytes)))
 		r.Use(captureLogIdent)
 		r.Use(credRecorder.Middleware)
+		r.Use(writeorigin.Middleware)
 		artifacts.MountApp(r, svc)
 	})
 
@@ -747,8 +762,12 @@ func (*ServeCmd) Run(_ *kong.Context) error {
 	// Credential usage counts live in memory between flushes; the flush loop
 	// stops with the server so the last interval is written, not dropped.
 	recorderCtx, stopRecorder := context.WithCancel(context.Background())
-	defer stopRecorder()
-	go credRecorder.Run(recorderCtx)
+	recorderDone := make(chan struct{})
+	go func() { credRecorder.Run(recorderCtx); close(recorderDone) }()
+	defer func() {
+		stopRecorder()
+		<-recorderDone
+	}()
 	// The audit flush loop outlives the HTTP drain so requests finishing
 	// during shutdown still reach the archive.
 	auditCtx, stopAudit := context.WithCancel(context.Background())
@@ -770,13 +789,15 @@ func (*ServeCmd) Run(_ *kong.Context) error {
 		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 		<-sig
 		logger.Info("shutting down")
-		stopRecorder()
 		shutdownCtx, c2 := context.WithTimeout(context.Background(), 10*time.Second)
 		defer c2()
-		_ = srv.Shutdown(shutdownCtx)
-		close(drained)
+		drainAndStopRecorder(func() {
+			_ = srv.Shutdown(shutdownCtx)
+			close(drained)
+		}, stopRecorder, recorderDone)
 	}()
 
+	svc.WarmAggregates(ctx)
 	logger.Info("arti-server listening",
 		"addr", cfg.Server.Addr, "base", cfg.Server.BaseURL, "bucket", cfg.Storage.Bucket, "web", cfg.Server.WebURL, "test_mode", cfg.Auth.TestMode)
 	err = srv.ListenAndServe()
@@ -785,6 +806,13 @@ func (*ServeCmd) Run(_ *kong.Context) error {
 	}
 	shuttingDown = true
 	return nil
+}
+
+// drainAndStopRecorder drains handlers before stopping and joining the recorder.
+func drainAndStopRecorder(drain func(), stop context.CancelFunc, done <-chan struct{}) {
+	drain()
+	stop()
+	<-done
 }
 
 func reqLogger(l *slog.Logger, sink audit.Sink) func(http.Handler) http.Handler {
@@ -804,6 +832,11 @@ func reqLogger(l *slog.Logger, sink audit.Sink) func(http.Handler) http.Handler 
 			// the authed group, fills this holder on the way past.
 			ident := &logIdent{}
 			ctx, entry := audit.WithEntry(context.WithValue(r.Context(), logIdentKey{}, ident))
+			ctx, streamError := httperr.WithStreamError(ctx)
+			var catalog *cataloglog.Entry
+			if r.Method == http.MethodGet && r.URL.Path == "/api/artifacts" {
+				ctx, catalog = cataloglog.WithEntry(ctx)
+			}
 			r = r.WithContext(ctx)
 			next.ServeHTTP(ww, r)
 
@@ -823,12 +856,18 @@ func reqLogger(l *slog.Logger, sink audit.Sink) func(http.Handler) http.Handler 
 			// httperr.ClientGone is the one definition of that, shared with the
 			// handlers; it counts cancellation only, so chimid.Timeout's 60s
 			// deadline still records as a 5xx.
-			//
-			// Deliberately narrow: only a would-be server fault is
-			// reclassified. A 2xx the client abandoned mid-download stays a
-			// 2xx, leaving success counts and latency percentiles untouched.
+			// An unwritten status (empty body) is net/http's implicit 200.
+			// Access logs use 499 for any cancellation; audit preserves 2xx/4xx outcomes.
+			// A stream failure keeps the wire status and is reported via stream_error.
 			status := ww.Status()
-			if status >= 500 && httperr.ClientGone(r, nil) {
+			if status == 0 {
+				status = http.StatusOK
+			}
+			auditStatus := status
+			if auditStatus >= 500 && httperr.ClientGone(r, nil) {
+				auditStatus = httperr.StatusClientClosedRequest
+			}
+			if httperr.ClientGone(r, streamError.Err) {
 				status = httperr.StatusClientClosedRequest
 			}
 			// Identity is logged alongside the request because `who did this`
@@ -841,15 +880,21 @@ func reqLogger(l *slog.Logger, sink audit.Sink) func(http.Handler) http.Handler 
 				"s", status, "b", ww.BytesWritten(),
 				"d", time.Since(start).Milliseconds(),
 			}
+			if streamError.Err != nil {
+				attrs = append(attrs, "stream_error", streamError.Err)
+			}
 			if ident.email != "" {
 				attrs = append(attrs, "email", ident.email)
 			}
 			if ident.cred != "" {
 				attrs = append(attrs, "cred", ident.cred, "ip", ident.ip)
 			}
+			if a := catalog.Attr(); a.Key != "" {
+				attrs = append(attrs, a)
+			}
 			l.Info("http", attrs...)
 			if sink != nil {
-				sink.Write(auditEvent(r, entry, ident, status, start))
+				sink.Write(auditEvent(r, entry, ident, auditStatus, start))
 			}
 		})
 	}

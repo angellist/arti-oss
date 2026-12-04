@@ -18,6 +18,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // ErrUnauthorized is returned when the upstream answers 401. The apps proxy
@@ -80,19 +81,29 @@ type RPCError struct {
 
 func (e *RPCError) Error() string { return fmt.Sprintf("mcp error %d: %s", e.Code, e.Message) }
 
+// Timings measures the initialize handshake (including the notification)
+// and tools/call. ToolCall is zero if initialize failed.
+type Timings struct {
+	Initialize time.Duration
+	ToolCall   time.Duration
+}
+
 // CallTool runs initialize (+ initialized when the server is stateful) then
 // tools/call, returning the raw JSON-RPC `result` (an MCP tool result with a
 // `content` array and optional `structuredContent`). bearer may be "".
 // consumer, when non-empty, is sent both as params._meta.consumer and as the
 // X-Snowflake-Consumer header so upstreams can attribute the call to the
 // calling app (e.g. "arti:<slug>") whichever of the two survives the proxy.
-func (c *Client) CallTool(ctx context.Context, endpoint, bearer, tool string, args map[string]any, consumer string) (json.RawMessage, error) {
+func (c *Client) CallTool(ctx context.Context, endpoint, bearer, tool string, args map[string]any, consumer string) (json.RawMessage, Timings, error) {
 	if args == nil {
 		args = map[string]any{}
 	}
+	var timings Timings
+	start := time.Now()
 	sess, err := c.initialize(ctx, endpoint, bearer)
 	if err != nil {
-		return nil, err
+		timings.Initialize = time.Since(start)
+		return nil, timings, err
 	}
 	// Only stateful Streamable-HTTP servers (those that hand back a session
 	// id) expect the initialized notification; arti's own stateless /mcp does
@@ -100,21 +111,24 @@ func (c *Client) CallTool(ctx context.Context, endpoint, bearer, tool string, ar
 	if sess != "" {
 		_, _, _ = c.do(ctx, endpoint, bearer, sess, "", rpcRequest{JSONRPC: "2.0", Method: "notifications/initialized"})
 	}
+	timings.Initialize = time.Since(start)
 	params := map[string]any{"name": tool, "arguments": args}
 	if consumer != "" {
 		params["_meta"] = map[string]any{"consumer": consumer}
 	}
+	start = time.Now()
 	resp, _, err := c.do(ctx, endpoint, bearer, sess, consumer, rpcRequest{
 		JSONRPC: "2.0", ID: 2, Method: "tools/call",
 		Params: params,
 	})
+	timings.ToolCall = time.Since(start)
 	if err != nil {
-		return nil, err
+		return nil, timings, err
 	}
 	if resp.Error != nil {
-		return nil, resp.Error
+		return nil, timings, resp.Error
 	}
-	return resp.Result, nil
+	return resp.Result, timings, nil
 }
 
 func (c *Client) initialize(ctx context.Context, endpoint, bearer string) (string, error) {

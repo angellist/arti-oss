@@ -8,7 +8,7 @@ import { APP_SORTS, selectApps, type AppSort } from "@/lib/apps";
 import { LABEL_CHIP } from "@/lib/chips";
 import { appHref, artifactHref } from "@/lib/hrefs";
 import { relativeTime } from "@/lib/time";
-import { BookmarkToggle } from "@/components/BookmarkButton";
+import { BookmarkIcon, BookmarkToggle } from "@/components/BookmarkButton";
 import CreatorName from "@/components/CreatorName";
 import { SearchIcon } from "@/components/SearchIcon";
 
@@ -213,7 +213,7 @@ export default function AppsGrid({
                 : "border border-neutral-200 text-neutral-600 hover:bg-neutral-50")
             }
           >
-            🔖 Bookmarked
+            <span className="inline-flex items-center gap-1"><BookmarkIcon filled={onlyBookmarked} /> Bookmarked</span>
           </button>
         ) : null}
 

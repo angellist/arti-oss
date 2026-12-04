@@ -29,6 +29,8 @@ type S3 struct {
 	bucket string
 }
 
+var _ Seekable = (*S3)(nil)
+
 // NewS3 constructs an S3 store. The bucket must already exist; bootstrap is a
 // deployment concern.
 //
@@ -58,13 +60,8 @@ func NewS3(cfg S3Config) (*S3, error) {
 	return &S3{cli: cli, bucket: cfg.Bucket}, nil
 }
 
-// Put buffers the reader to compute SHA-256 + size, then uploads with the
-// digest stored as user metadata.
-func (s *S3) Put(ctx context.Context, key string, r io.Reader, opts PutOpts) (PutResult, error) {
-	data, err := io.ReadAll(r)
-	if err != nil {
-		return PutResult{}, err
-	}
+// Put uploads data with its SHA-256 stored as user metadata.
+func (s *S3) Put(ctx context.Context, key string, data []byte, opts PutOpts) (PutResult, error) {
 	sum := sha256.Sum256(data)
 	shaHex := hex.EncodeToString(sum[:])
 
@@ -85,16 +82,24 @@ func (s *S3) Put(ctx context.Context, key string, r io.Reader, opts PutOpts) (Pu
 
 // Get returns the object reader and metadata. Caller must Close the reader.
 func (s *S3) Get(ctx context.Context, key string) (io.ReadCloser, ObjectInfo, error) {
+	reader, info, _, err := (minio.Core{Client: s.cli}).GetObject(ctx, s.bucket, key, minio.GetObjectOptions{})
+	if err != nil {
+		return nil, ObjectInfo{}, mapErr(err)
+	}
+	return reader, oiFromMinio(info), nil
+}
+
+// GetSeekable opens a reader for callers that need to serve byte ranges.
+func (s *S3) GetSeekable(ctx context.Context, key string) (io.ReadCloser, error) {
 	obj, err := s.cli.GetObject(ctx, s.bucket, key, minio.GetObjectOptions{})
 	if err != nil {
-		return nil, ObjectInfo{}, mapErr(err)
+		return nil, mapErr(err)
 	}
-	info, err := obj.Stat()
-	if err != nil {
+	if _, err := obj.Stat(); err != nil {
 		_ = obj.Close()
-		return nil, ObjectInfo{}, mapErr(err)
+		return nil, mapErr(err)
 	}
-	return obj, oiFromMinio(info), nil
+	return obj, nil
 }
 
 // Stat returns metadata about a single object.
@@ -159,7 +164,7 @@ func oiFromMinio(o minio.ObjectInfo) ObjectInfo {
 }
 
 // userMeta scans both UserMetadata (populated by StatObject) and Metadata
-// (populated by GetObject + Stat()) for a user-set header, case-insensitively.
+// (populated by Core.GetObject) for a user-set header, case-insensitively.
 // minio-go normalizes keys differently between the two paths, so we treat both
 // as opaque maps and match any key whose suffix is either the literal user
 // key or "x-amz-meta-<user key>".

@@ -8,6 +8,41 @@ and PATCH otherwise.
 Sections are generated from the commit subjects of the changes in each snapshot;
 entries describe only what ships in this repository.
 
+## 0.2.3 — 2026-12-04
+
+### Features
+
+- apikeys: let admins mint never-expiring API keys (DB migrate 1)
+- app: show the full-page corner controls on /app pages
+- arti: record the harness and session behind each write (DB migrate 2)
+- auth: refuse new accounts at closed domains (AUTH_CLOSED_DOMAINS)
+- list: add access=<email> filter on creator, allowed_access, allowed_write
+- owner: let admins transfer ownership without the Slack DM
+- web: mirror a framed document's #fragment onto the page URL
+- web: move New menu to a plus button in the rail header
+
+### Fixes
+
+- web: upgrade Next.js from 16.3.3 to 16.4.6, which fixes the critical RCE advisories GHSA-673q-mjm6-r5xr and GHSA-xqc2-xf4c-x3h3
+- store: retry appends when the base version changes
+- web: copy comment links from HTML artifacts via the parent page
+- web: hide views by default and let ⋮ close the column menu
+
+### Documentation and performance
+
+- aggregates: coalesce cold loads and warm the shared cache
+- api: paginate artifact version lists
+- apps: cache parsed manifests by artifact version
+- http: cache immutable artifact content privately
+- search: fetch only the latest artifact ID for flag updates
+- show catalog rows before the total count arrives
+- store: index slug versions including archived artifacts (DB migrate 1)
+- store: let the catalog's created_at sort use its index
+- store: resolve bookmarked searches from the caller's bookmarks
+- web: paint the shell instantly and stream page data
+- web: state the CI Node version so it holds for every CI
+- web: switch the Bookmarked filter from a client cache
+
 ## 0.2.2 — 2026-11-06
 
 ### Features

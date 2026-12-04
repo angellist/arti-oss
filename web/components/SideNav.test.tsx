@@ -15,7 +15,7 @@ vi.mock("next/navigation", () => ({
 
 vi.mock("@/lib/arti", () => ({
   getAggregates: async () => ({ scope_types: [], scopes: [], labels: [], content_types: [] }),
-  getMe: async () => null,
+  getMeShared: async () => null,
   listApiKeys: async () => [],
 }));
 
@@ -63,13 +63,59 @@ describe("SideNav mobile drawer", () => {
     expect(drawer()).toBeNull();
   });
 
-  it("stays open when a submenu trigger is tapped, or its items unmount before they can be used", () => {
+  it("keeps the New trigger in the top bar, where click opens its menu without closing the drawer", () => {
     openDrawer();
-    const newTrigger = drawer()!.querySelector('[aria-haspopup="menu"]');
-    expect(newTrigger).not.toBeNull();
-    click(newTrigger as Element);
+    const bar = container.querySelector('[aria-label="mobile navigation bar"]')!;
+    const newTrigger = bar.querySelector('[aria-label="New"]')!;
+    expect(newTrigger.parentElement!.nextElementSibling).toBe(bar.querySelector('[aria-label="close navigation"]'));
+    click(newTrigger);
     expect(drawer()).not.toBeNull();
     expect(document.querySelector('[role="menu"]')).not.toBeNull();
+  });
+});
+
+describe("SideNav full rail header", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    window.localStorage.clear();
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root.render(
+        <RailModeShell>
+          <SideNav />
+        </RailModeShell>,
+      );
+    });
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+    window.localStorage.clear();
+  });
+
+  const rail = () => container.querySelector('[aria-label="navigation rail"]');
+
+  it("places New immediately left of the collapse toggle, styled identically", () => {
+    const collapse = rail()!.querySelector('[aria-label="collapse navigation"]')!;
+    const newTrigger = collapse.previousElementSibling!.querySelector('[aria-label="New"]')!;
+    expect(newTrigger.className).toBe(collapse.className);
+  });
+
+  it("opens on click and closes on a second click; hover does not open it", () => {
+    const newTrigger = rail()!.querySelector('[aria-label="New"]')!;
+    act(() => {
+      newTrigger.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+    });
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+    click(newTrigger);
+    expect(document.querySelector('[role="menu"]')).not.toBeNull();
+    click(newTrigger);
+    expect(document.querySelector('[role="menu"]')).toBeNull();
   });
 });
 

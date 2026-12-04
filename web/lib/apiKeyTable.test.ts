@@ -31,6 +31,14 @@ describe("keyStatus", () => {
     expect(keyStatus(expired, now)).toBe("Expired");
     expect(keyStatus(active, now)).toBe("Active");
   });
+  it("sorts a key with no expiry after every dated key", () => {
+    const never = key({ name: "never", expires_at: null });
+    expect(sortKeys([never, active], "expires", "asc", noMetrics, now).map((k) => k.name)).toEqual(["active", "never"]);
+  });
+  it("treats a key with no expiry as Active", () => {
+    expect(keyStatus(key({ expires_at: null }), now)).toBe("Active");
+    expect(keyStatus(key({ expires_at: null, revoked_at: "2026-09-03T00:00:00Z" }), now)).toBe("Revoked");
+  });
 });
 
 describe("scopeLabel", () => {

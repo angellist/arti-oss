@@ -27,20 +27,23 @@ import (
 	sqlc "github.com/angellist/arti-oss/gen/sqlc"
 	"github.com/angellist/arti-oss/internal/audit"
 	"github.com/angellist/arti-oss/internal/auth"
+	"github.com/angellist/arti-oss/internal/cataloglog"
 	"github.com/angellist/arti-oss/internal/httperr"
 	"github.com/angellist/arti-oss/internal/pkgzip"
 	"github.com/angellist/arti-oss/internal/rbac"
 	"github.com/angellist/arti-oss/internal/slacknotify"
 	"github.com/angellist/arti-oss/internal/store/opensearch"
 	"github.com/angellist/arti-oss/internal/store/pgstore"
+	"github.com/angellist/arti-oss/internal/writeorigin"
 )
 
 // Service is the business-layer surface used by REST and MCP handlers.
 // Methods are deliberately HTTP-agnostic — they take/return plain
 // structs + sentinel errors, never `http.Request`.
 type Service struct {
-	store   *pgstore.Store
-	baseURL string
+	store               *pgstore.Store
+	baseURL             string
+	sessionURLTemplates map[string]string
 	// embedToken, when set, mints a scoped comment token so the comments
 	// overlay can be injected into served HTML pages. Wired in cmd_serve to
 	// the comments service; nil disables injection.
@@ -417,11 +420,15 @@ func (s *Service) create(ctx context.Context, req CreateRequest, creator string)
 		AssertedBy:         author.owner(creator),
 		WrittenVia:         auth.CredentialFromContext(ctx).Ref(),
 		WrittenViaName:     auth.CredentialFromContext(ctx).Label,
-		Scopes:             scopes,
-		Labels:             labels,
-		Metadata:           meta,
-		AllowedAccess:      access,
-		AllowedWrite:       write,
+		// Declared provenance: the header parsed by writeorigin.Middleware,
+		// with header keys winning over the request body's write_origin. Never
+		// consulted above — it is recorded, not trusted.
+		WriteOrigin:   writeorigin.Resolve(ctx, req.WriteOrigin).JSON(),
+		Scopes:        scopes,
+		Labels:        labels,
+		Metadata:      meta,
+		AllowedAccess: access,
+		AllowedWrite:  write,
 		// An omitted ACL is an INHERIT, not a value: Put re-resolves it from
 		// the fresh prior version inside its critical section, so a publish
 		// racing an ACL change can't persist (let alone fan out) this
@@ -478,7 +485,7 @@ func (s *Service) create(ctx context.Context, req CreateRequest, creator string)
 		}()
 	}
 
-	return ToInfo(row, s.baseURL), nil
+	return ToInfo(row, s.baseURL, s.sessionURLTemplates), nil
 }
 
 // Append appends content to an existing slug, creating a new version
@@ -584,6 +591,7 @@ func (s *Service) Append(ctx context.Context, slug string, req AppendRequest, cr
 		AssertedBy:     author.owner(creator),
 		WrittenVia:     auth.CredentialFromContext(ctx).Ref(),
 		WrittenViaName: auth.CredentialFromContext(ctx).Label,
+		WriteOrigin:    writeorigin.Resolve(ctx, req.WriteOrigin).JSON(),
 		ContentType:    req.ContentType,
 		Title:          req.Title,
 		Description:    req.Description,
@@ -660,7 +668,7 @@ func (s *Service) Append(ctx context.Context, slug string, req AppendRequest, cr
 				// Couldn't record — log via the returned info but don't fail
 				// the write. Worst case: future retries with the same key
 				// re-append (which is what the un-keyed path does anyway).
-				return ToInfo(row, s.baseURL), false, nil
+				return ToInfo(row, s.baseURL, s.sessionURLTemplates), false, nil
 			}
 			if !inserted {
 				// Another writer beat us to it. Look up their row and
@@ -680,7 +688,7 @@ func (s *Service) Append(ctx context.Context, slug string, req AppendRequest, cr
 		}
 	}
 
-	return ToInfo(row, s.baseURL), false, nil
+	return ToInfo(row, s.baseURL, s.sessionURLTemplates), false, nil
 }
 
 // errIdempotencyStale signals an idempotency-cache hit whose recorded
@@ -931,6 +939,11 @@ func (s *Service) Get(ctx context.Context, id uuid.UUID, caller string) (Artifac
 	if err != nil {
 		return ArtifactInfo{}, err
 	}
+	slug := ""
+	if row.NamedSlug != nil {
+		slug = *row.NamedSlug
+	}
+	ctx = s.store.WithMetadataAuthority(ctx, caller, slug)
 	if err := s.checkAccess(ctx, row, caller); err != nil {
 		return ArtifactInfo{}, err
 	}
@@ -942,7 +955,7 @@ func (s *Service) Get(ctx context.Context, id uuid.UUID, caller string) (Artifac
 // matches exactly what the server will allow — no client-side re-derivation of
 // creator/admin/group/idp logic. Only for single-artifact caller-aware paths.
 func (s *Service) infoWithWrite(ctx context.Context, row sqlc.Artifact, caller string) ArtifactInfo {
-	info := ToInfo(row, s.baseURL)
+	info := ToInfo(row, s.baseURL, s.sessionURLTemplates)
 	cw := s.checkWriteAccess(ctx, row, caller) == nil
 	info.CanWrite = &cw
 	if owner, err := s.store.DocOwner(ctx, row); err == nil && owner != "" {
@@ -1002,6 +1015,7 @@ func (s *Service) isDocOwner(ctx context.Context, row sqlc.Artifact, caller stri
 // (silently hiding restricted newer versions). Pinned version requests
 // still 404 if the caller lacks access to that exact version.
 func (s *Service) GetBySlug(ctx context.Context, slug string, version *int32, caller string) (ArtifactInfo, error) {
+	ctx = s.store.WithMetadataAuthority(ctx, caller, slug)
 	admin, err := s.canManageArtifacts(ctx, caller)
 	if err != nil {
 		return ArtifactInfo{}, err
@@ -1023,8 +1037,7 @@ func (s *Service) GetBySlug(ctx context.Context, slug string, version *int32, ca
 	return s.infoWithWrite(ctx, row, caller), nil
 }
 
-// Versions returns every non-deleted version under a slug that `caller`
-// can see. Admins see all versions including archived.
+// Versions returns every non-deleted version under a slug that caller can see.
 func (s *Service) Versions(ctx context.Context, slug string, caller string) ([]ArtifactInfo, error) {
 	rows, err := s.store.Versions(ctx, slug)
 	if err != nil {
@@ -1041,9 +1054,45 @@ func (s *Service) Versions(ctx context.Context, slug string, caller string) ([]A
 			}
 			return nil, err
 		}
-		out = append(out, ToInfo(r, s.baseURL))
+		out = append(out, ToInfo(r, s.baseURL, s.sessionURLTemplates))
 	}
 	return out, nil
+}
+
+// VersionsPage returns accessible, non-deleted versions newest first.
+func (s *Service) VersionsPage(ctx context.Context, slug, caller string, limit int, before *int32) (VersionsResponse, error) {
+	if limit < 1 || limit > 500 {
+		return VersionsResponse{}, fmt.Errorf("limit must be between 1 and 500")
+	}
+	admin, err := s.canManageArtifacts(ctx, caller)
+	if err != nil {
+		return VersionsResponse{}, err
+	}
+	var groups []string
+	if admin {
+		caller = ""
+	} else {
+		if caller == "" {
+			return VersionsResponse{Versions: []ArtifactInfo{}}, nil
+		}
+		groups, err = s.store.ReadTokens(ctx, caller)
+		if err != nil {
+			return VersionsResponse{}, err
+		}
+	}
+	rows, err := s.store.VersionsPage(ctx, slug, caller, groups, limit, before)
+	if err != nil {
+		return VersionsResponse{}, err
+	}
+	res := VersionsResponse{Versions: make([]ArtifactInfo, 0, min(len(rows), limit))}
+	if len(rows) > limit {
+		rows = rows[:limit]
+		res.NextBeforeVersion = rows[len(rows)-1].Version
+	}
+	for _, row := range rows {
+		res.Versions = append(res.Versions, ToInfo(row, s.baseURL, s.sessionURLTemplates))
+	}
+	return res, nil
 }
 
 // List + Search return ListResponse-shaped data.
@@ -1068,6 +1117,23 @@ func (s *Service) List(ctx context.Context, in pgstore.ListInput) (ListResponse,
 }
 
 func (s *Service) Search(ctx context.Context, q string, in pgstore.ListInput) (ListResponse, error) {
+	// Pull `slug:smoke-test foo bar` style tokens out of the search box and
+	// fold them into the structured filters. Whatever is left becomes the
+	// substring search.
+	filters, negated, remainder := parseQuery(q)
+	mergeFilters(&in, filters, negated)
+	// `bookmarked:me` is the only form: it reads the signed-in identity, never
+	// callerForList's, which is empty for admins.
+	if len(filters["bookmarked"]) > 0 {
+		me := auth.EmailFromContext(ctx)
+		in.BookmarkedBy = &me
+	}
+	if remainder == "" && len(filters) == 0 && len(negated) == 0 && q != "" {
+		// User typed bare text — keep it as the substring.
+		remainder = q
+	}
+	q = remainder
+
 	hide, herr := s.appCouchHidden(ctx, in.CallerEmail)
 	if herr != nil {
 		return ListResponse{}, herr
@@ -1089,6 +1155,7 @@ func (s *Service) Search(ctx context.Context, q string, in pgstore.ListInput) (L
 	//
 	// `bookmarked:` stays on Postgres too: bookmarks live only in artifact_bookmarks.
 	// So does `owner:`: ownership lives in artifact_owners, not in the index.
+	// So does `access:`: the index carries no allowed_write.
 	//
 	// A `via:` filter stays on Postgres for a different reason: the index has
 	// no written_via field, and EnsureIndex never revises the mapping of an
@@ -1096,8 +1163,11 @@ func (s *Service) Search(ctx context.Context, q string, in pgstore.ListInput) (L
 	// a term filter on it would match nothing — a search that silently answers
 	// with other credentials' documents. `via:` is an audit filter, where
 	// missing a document costs more than losing relevance ranking.
-	if q != "" && in.OrderBy == "" && s.osClient.Enabled() &&
-		(!in.LatestPerSlug || !in.IncludeArchived) && in.WrittenVia == nil && in.BookmarkedBy == nil && in.Owner == nil {
+	// total=only stays on Postgres: it answers a total=skip page, which only
+	// the Postgres path produces, so both must count the same rows.
+	originFiltered := in.OriginHarness != nil || in.OriginSession != nil || in.OriginAgent != nil
+	if q != "" && !in.CountOnly && in.OrderBy == "" && s.osClient.Enabled() &&
+		(!in.LatestPerSlug || !in.IncludeArchived) && in.WrittenVia == nil && in.BookmarkedBy == nil && in.Owner == nil && in.Access == nil && !originFiltered {
 		osResult, err := s.osSearch(ctx, q, in)
 		if err == nil {
 			return osResult, nil
@@ -1219,7 +1289,7 @@ func (s *Service) osSearch(ctx context.Context, q string, in pgstore.ListInput) 
 			out.Total--
 			continue
 		}
-		info := ToInfo(row, s.baseURL)
+		info := ToInfo(row, s.baseURL, s.sessionURLTemplates)
 		info.Score = scoreMap[idStr]
 		info.Highlights = highlightMap[idStr]
 		out.Artifacts = append(out.Artifacts, info)
@@ -1233,9 +1303,12 @@ func (s *Service) osSearch(ctx context.Context, q string, in pgstore.ListInput) 
 }
 
 func (s *Service) listResp(ctx context.Context, res pgstore.ListResult) ListResponse {
-	out := ListResponse{Total: res.Total, Artifacts: make([]ArtifactInfo, 0, len(res.Rows))}
+	if len(res.Rows) > 0 {
+		defer cataloglog.FromContext(ctx).Phase("hydrate_ms")()
+	}
+	out := ListResponse{Total: res.Total, HasMore: res.HasMore, Artifacts: make([]ArtifactInfo, 0, len(res.Rows))}
 	for _, r := range res.Rows {
-		out.Artifacts = append(out.Artifacts, ToInfo(r, s.baseURL))
+		out.Artifacts = append(out.Artifacts, ToInfo(r, s.baseURL, s.sessionURLTemplates))
 	}
 	s.fillCommentCounts(ctx, out.Artifacts)
 	s.fillViewCounts(ctx, out.Artifacts)
@@ -1309,6 +1382,10 @@ func (s *Service) fillViewCounts(ctx context.Context, infos []ArtifactInfo) {
 // Caller closes the reader. PACKAGE artifacts return the raw zip.
 // 404s for callers without access.
 func (s *Service) Content(ctx context.Context, id uuid.UUID, caller string) (io.ReadCloser, string, sqlc.Artifact, error) {
+	return s.content(ctx, id, caller, false)
+}
+
+func (s *Service) content(ctx context.Context, id uuid.UUID, caller string, serveMedia bool) (io.ReadCloser, string, sqlc.Artifact, error) {
 	row, err := s.store.GetByID(ctx, id)
 	if err != nil {
 		return nil, "", row, err
@@ -1316,7 +1393,7 @@ func (s *Service) Content(ctx context.Context, id uuid.UUID, caller string) (io.
 	if err := s.checkAccess(ctx, row, caller); err != nil {
 		return nil, "", row, err
 	}
-	rc, err := s.store.Content(ctx, row)
+	rc, err := s.openContent(ctx, row, serveMedia)
 	if err != nil {
 		return nil, "", row, err
 	}
@@ -1326,6 +1403,10 @@ func (s *Service) Content(ctx context.Context, id uuid.UUID, caller string) (io.
 // ContentBySlug is the slug variant of Content. version==nil for a
 // non-admin caller returns the latest version the caller can read.
 func (s *Service) ContentBySlug(ctx context.Context, slug string, version *int32, caller string) (io.ReadCloser, string, sqlc.Artifact, error) {
+	return s.contentBySlug(ctx, slug, version, caller, false)
+}
+
+func (s *Service) contentBySlug(ctx context.Context, slug string, version *int32, caller string, serveMedia bool) (io.ReadCloser, string, sqlc.Artifact, error) {
 	var row sqlc.Artifact
 	admin, err := s.canManageArtifacts(ctx, caller)
 	if err != nil {
@@ -1342,11 +1423,18 @@ func (s *Service) ContentBySlug(ctx context.Context, slug string, version *int32
 	if err != nil {
 		return nil, "", row, err
 	}
-	rc, err := s.store.Content(ctx, row)
+	rc, err := s.openContent(ctx, row, serveMedia)
 	if err != nil {
 		return nil, "", row, err
 	}
 	return rc, row.ContentType, row, nil
+}
+
+func (s *Service) openContent(ctx context.Context, row sqlc.Artifact, serveMedia bool) (io.ReadCloser, error) {
+	if serveMedia && isMediaContentType(row.ContentType) {
+		return s.store.ContentSeekable(ctx, row)
+	}
+	return s.store.Content(ctx, row)
 }
 
 // ListPackageFiles returns the manifest for a PACKAGE artifact.
@@ -1374,10 +1462,27 @@ func (s *Service) ListPackageFiles(ctx context.Context, row sqlc.Artifact) (Pack
 	return out, nil
 }
 
+// ReadPackageFileByIdent resolves a readable artifact by UUID or slug and fetches one entry.
+func (s *Service) ReadPackageFileByIdent(ctx context.Context, ident string, version *int32, caller, path string) ([]byte, string, error) {
+	row, err := s.resolveIdent(ctx, ident, version, caller)
+	if err != nil {
+		return nil, "", err
+	}
+	return s.ReadPackageFile(ctx, row, path)
+}
+
 // ReadPackageFile fetches a single entry from a PACKAGE.
 func (s *Service) ReadPackageFile(ctx context.Context, row sqlc.Artifact, path string) ([]byte, string, error) {
 	if !pgstore.IsPackageLike(row.ArtifactType) {
 		return nil, "", errBadRequest("not a PACKAGE artifact")
+	}
+	var meta struct {
+		Package *pkgzip.Manifest `json:"package"`
+	}
+	// Why: Create builds the authoritative manifest from the stored bytes;
+	// packages cannot be appended.
+	if err := json.Unmarshal(row.Metadata, &meta); err == nil && meta.Package != nil && meta.Package.Format == "zip" && !meta.Package.HasEntry(path) {
+		return nil, "", fmt.Errorf("%w: %w: %q", pgstore.ErrNotFound, pkgzip.ErrEntryNotFound, path)
 	}
 	rc, err := s.store.Content(ctx, row)
 	if err != nil {
@@ -1388,7 +1493,11 @@ func (s *Service) ReadPackageFile(ctx context.Context, row sqlc.Artifact, path s
 	if err != nil {
 		return nil, "", err
 	}
-	return pkgzip.ReadEntry(zipBytes, path)
+	body, ct, err := pkgzip.ReadEntry(zipBytes, path)
+	if errors.Is(err, pkgzip.ErrEntryNotFound) {
+		return nil, "", fmt.Errorf("%w: %w", pgstore.ErrNotFound, err)
+	}
+	return body, ct, err
 }
 
 // ArchiveByID soft-deletes one version.
@@ -1961,6 +2070,10 @@ func (s *Service) httpAppendBySlug(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) httpList(w http.ResponseWriter, r *http.Request) {
 	in := parseList(r)
+	in.LatestPerSlug = latestPerSlugFor(r, in)
+	if entry := cataloglog.FromContext(r.Context()); entry != nil {
+		entry.SetShape(catalogShape(in))
+	}
 	caller, err := s.callerForList(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", err.Error())
@@ -1971,7 +2084,6 @@ func (s *Service) httpList(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal", err.Error())
 		return
 	}
-	in.LatestPerSlug = latestPerSlugFor(r, in)
 	res, err := s.List(r.Context(), in)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", err.Error())
@@ -2022,29 +2134,14 @@ func (s *Service) httpSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Pull `slug:smoke-test foo bar` style tokens out of the search box and
-	// fold them into the structured filters. Whatever is left becomes the
-	// substring search.
-	filters, negated, remainder := parseQuery(q)
-	mergeFilters(&in, filters, negated)
-	// `bookmarked:me` is the only form: it reads the signed-in identity, never
-	// callerForList's, which is empty for admins.
-	if len(filters["bookmarked"]) > 0 {
-		me := auth.EmailFromContext(r.Context())
-		in.BookmarkedBy = &me
-	}
-	if remainder == "" && len(filters) == 0 && len(negated) == 0 && q != "" {
-		// User typed bare text — keep it as the substring.
-		remainder = q
-	}
 	// Same latest-per-slug policy as the plain list: collapse to one row
 	// per slug unless the caller drilled in via the dedicated ?slug= param
 	// or asked for ?all_versions=true. A `slug:` token in the search box is
-	// a search (mergeFilters has set in.Slug so it still filters), NOT a
+	// a search (Search folds it into in.Slug so it still filters), NOT a
 	// drill-in — so latestPerSlugFor deliberately keys off the raw ?slug=
 	// param, not in.Slug, and a slug: search stays collapsed by default.
 	in.LatestPerSlug = latestPerSlugFor(r, in)
-	res, err := s.Search(r.Context(), remainder, in)
+	res, err := s.Search(r.Context(), q, in)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", err.Error())
 		return
@@ -2066,12 +2163,13 @@ func (s *Service) httpGetMeta(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) httpGetContent(w http.ResponseWriter, r *http.Request) {
+	w = &contentCacheWriter{ResponseWriter: w}
 	id, ok := parseUUIDParam(w, r, "id")
 	if !ok {
 		return
 	}
 	caller := auth.EmailFromContext(r.Context())
-	rc, ct, row, err := s.Content(r.Context(), id, caller)
+	rc, ct, row, err := s.content(r.Context(), id, caller, true)
 	if writeMaybeNotFound(w, err) {
 		return
 	}
@@ -2079,6 +2177,9 @@ func (s *Service) httpGetContent(w http.ResponseWriter, r *http.Request) {
 	setContentDisposition(w, r, row.Title, ct, row.ArtifactType)
 	if s.htmlEditMode(r, htmlEditRow{artifactType: row.ArtifactType, contentType: ct}) {
 		s.writeHTMLEditPage(w, rc, ct, id.String())
+		return
+	}
+	if immutableContentCache(w, r, row, rc) {
 		return
 	}
 	s.writeServedContent(w, r, rc, ct, row, caller, auth.NameFromContext(r.Context()), auth.PictureFromContext(r.Context()), fullPageContext(r))
@@ -2144,25 +2245,70 @@ func (s *Service) httpGetBySlug(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) httpGetBySlugRaw(w http.ResponseWriter, r *http.Request) {
+	w = &contentCacheWriter{ResponseWriter: w}
 	slug := chi.URLParam(r, "slug")
 	ver := parseVersion(r)
 	caller := auth.EmailFromContext(r.Context())
-	rc, ct, row, err := s.ContentBySlug(r.Context(), slug, ver, caller)
+	rc, ct, row, err := s.contentBySlug(r.Context(), slug, ver, caller, true)
 	if writeMaybeNotFound(w, err) {
 		return
 	}
 	defer rc.Close()
 	setContentDisposition(w, r, row.Title, ct, row.ArtifactType)
+	if ver != nil {
+		if immutableContentCache(w, r, row, rc) {
+			return
+		}
+	}
 	s.writeServedContent(w, r, rc, ct, row, caller, auth.NameFromContext(r.Context()), auth.PictureFromContext(r.Context()), false)
 }
 
 func (s *Service) httpVersions(w http.ResponseWriter, r *http.Request) {
 	slug := chi.URLParam(r, "slug")
 	caller := auth.EmailFromContext(r.Context())
+	q := r.URL.Query()
+	if !q.Has("limit") {
+		slog.Info("unpaginated artifact versions", "m", r.Method,
+			"p", "/api/artifacts/by-slug/{slug}/versions", "email", caller,
+			"cred", auth.CredentialFromContext(r.Context()).Ref())
+	}
+	var before *int32
+	if q.Has("before_version") {
+		n, err := strconv.ParseInt(q.Get("before_version"), 10, 32)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "bad_request", "before_version must be an integer")
+			return
+		}
+		v := int32(n)
+		before = &v
+	}
+	if q.Has("limit") {
+		limit, err := strconv.Atoi(q.Get("limit"))
+		if err != nil || limit < 1 || limit > 500 {
+			writeError(w, http.StatusBadRequest, "bad_request", "limit must be between 1 and 500")
+			return
+		}
+		res, err := s.VersionsPage(r.Context(), slug, caller, limit, before)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+		return
+	}
 	v, err := s.Versions(r.Context(), slug, caller)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", err.Error())
 		return
+	}
+	if before != nil {
+		filtered := make([]ArtifactInfo, 0, len(v))
+		for _, info := range v {
+			if info.Version != nil && *info.Version < *before {
+				filtered = append(filtered, info)
+			}
+		}
+		v = filtered
 	}
 	writeJSON(w, http.StatusOK, VersionsResponse{Versions: v})
 }
@@ -2540,7 +2686,7 @@ func (s *Service) UpdateMetadata(ctx context.Context, id uuid.UUID, req UpdateMe
 		if gerr != nil {
 			return ArtifactInfo{}, gerr
 		}
-		info, err = ToInfo(row, s.baseURL), nil
+		info, err = ToInfo(row, s.baseURL, s.sessionURLTemplates), nil
 	}
 	if err != nil {
 		return ArtifactInfo{}, err
@@ -2859,8 +3005,9 @@ func (s *Service) httpApp(w http.ResponseWriter, r *http.Request) {
 		s.writeAppConsentPage(w, r, row)
 		return
 	}
+	chrome := &appChrome{stale: stale, corner: appCornerFor(row, identErr == nil, ver != nil)}
 	tw := &writeErrTracker{ResponseWriter: w}
-	if err := s.serveAppRow(tw, r, row, caller, "", "", "", nil, stale); err != nil {
+	if err := s.serveAppRow(tw, r, row, caller, "", "", "", nil, chrome); err != nil {
 		writeBadOrInternal(w, err)
 		return
 	}
@@ -2957,9 +3104,9 @@ func (s *Service) resolveIdent(ctx context.Context, ident string, ver *int32, ca
 // to be "". userOrigins is that surface's embedder-origin allowlist (nil
 // outside user mode), forwarded to the bridge for the token relay.
 //
-// stale, when non-nil, overlays the "a newer version is available" strip on
-// the page (see injectStaleAppBanner). Only /app/{ident} passes one.
-func (s *Service) serveAppRow(w http.ResponseWriter, r *http.Request, row sqlc.Artifact, caller, frameAncestors, filesBase, userSurface string, userOrigins []string, stale *staleNotice) error {
+// chrome, when non-nil, overlays arti's own controls on the page: the "a newer
+// version is available" strip and the corner strip. Only /app/{ident} passes one.
+func (s *Service) serveAppRow(w http.ResponseWriter, r *http.Request, row sqlc.Artifact, caller, frameAncestors, filesBase, userSurface string, userOrigins []string, chrome *appChrome) error {
 	// Launch page precedence: arti-app.json `entry` is the source of truth for
 	// an APP (it's what the manifest documents), then the package entry_point,
 	// then index.html.
@@ -3006,7 +3153,10 @@ func (s *Service) serveAppRow(w http.ResponseWriter, r *http.Request, row sqlc.A
 		// Only arti's own /app/ page: an embed surface's host owns its chrome.
 		body = s.injectComments(body, ct, aid, row.CommentsEnabled, caller, auth.NameFromContext(r.Context()), auth.PictureFromContext(r.Context()))
 	}
-	body = injectStaleAppBanner(body, ct, stale)
+	if chrome != nil {
+		body = injectStaleAppBanner(body, ct, chrome.stale)
+		body = injectAppCorner(body, ct, chrome.corner)
+	}
 	s.setContentSecurityAppFA(w, ct, frameAncestors)
 	_, _ = w.Write(body)
 	return nil
@@ -3812,7 +3962,12 @@ func (s *Service) writeServedContent(w http.ResponseWriter, r *http.Request, rc 
 	if row.SizeBytes != nil && *row.SizeBytes >= 0 {
 		w.Header().Set("Content-Length", strconv.FormatInt(*row.SizeBytes, 10))
 	}
-	_, _ = io.Copy(w, rc)
+	if _, err := io.Copy(w, rc); err != nil {
+		httperr.RecordStreamError(r.Context(), err)
+		if !httperr.ClientGone(r, err) {
+			slog.Error("artifact stream failed", "artifact_id", pgstore.UUIDFromPG(row.ArtifactID).String(), "err", err)
+		}
+	}
 }
 
 func setContentSecurity(w http.ResponseWriter, ct string) {
@@ -4339,7 +4494,8 @@ func versionGuard(req CreateRequest, at string, prev sqlc.Artifact) error {
 // value is taken verbatim so it may itself contain colons.
 var fieldKeys = map[string]bool{
 	"slug": true, "creator": true, "owner": true, "scope": true, "type": true, "label": true,
-	"content_type": true, "via": true, "bookmarked": true,
+	"content_type": true, "via": true, "bookmarked": true, "access": true,
+	"harness": true, "session": true, "agent": true,
 }
 
 // negatableKeys are the fields a leading `-` may exclude (e.g. `-label:foo`).
@@ -4419,6 +4575,11 @@ func mergeFilters(in *pgstore.ListInput, filters, negated map[string][]string) {
 			in.Owner = v
 		}
 	}
+	if in.Access == nil {
+		if v := first("access"); v != nil {
+			in.Access = v
+		}
+	}
 	if in.Scope == nil {
 		if v := first("scope"); v != nil {
 			in.Scope = v
@@ -4437,6 +4598,21 @@ func mergeFilters(in *pgstore.ListInput, filters, negated map[string][]string) {
 	if in.WrittenVia == nil {
 		if v := first("via"); v != nil {
 			in.WrittenVia = v
+		}
+	}
+	if in.OriginHarness == nil {
+		if v := first("harness"); v != nil {
+			in.OriginHarness = v
+		}
+	}
+	if in.OriginSession == nil {
+		if v := first("session"); v != nil {
+			in.OriginSession = v
+		}
+	}
+	if in.OriginAgent == nil {
+		if v := first("agent"); v != nil {
+			in.OriginAgent = v
 		}
 	}
 	if labels := filters["label"]; len(labels) > 0 {
@@ -4473,6 +4649,9 @@ func parseList(r *http.Request) pgstore.ListInput {
 	if v := q.Get("owner"); v != "" {
 		in.Owner = &v
 	}
+	if v := q.Get("access"); v != "" {
+		in.Access = &v
+	}
 	if v := q.Get("scope"); v != "" {
 		in.Scope = &v
 	}
@@ -4481,6 +4660,15 @@ func parseList(r *http.Request) pgstore.ListInput {
 	}
 	if v := q.Get("via"); v != "" {
 		in.WrittenVia = &v
+	}
+	if v := q.Get("harness"); v != "" {
+		in.OriginHarness = &v
+	}
+	if v := q.Get("session"); v != "" {
+		in.OriginSession = &v
+	}
+	if v := q.Get("agent"); v != "" {
+		in.OriginAgent = &v
 	}
 	if vs := q["label"]; len(vs) > 0 {
 		in.Labels = vs
@@ -4500,6 +4688,12 @@ func parseList(r *http.Request) pgstore.ListInput {
 	}
 	if v := q.Get("order_dir"); v != "" {
 		in.OrderDir = v
+	}
+	switch q.Get("total") {
+	case "skip":
+		in.SkipTotal = true
+	case "only":
+		in.CountOnly = true
 	}
 	return in
 }
@@ -4554,21 +4748,24 @@ func writeError(w http.ResponseWriter, status int, code, detail string) {
 //     response bodies, so without this line a genuine 500 leaves no record of
 //     what broke — the prod failures above ran for a week undiagnosable for
 //     exactly that reason.
-//
-// The route pattern is logged rather than r.URL.Path deliberately: some paths
-// carry a scoped token in a segment (see redactLogPath), and the pattern is
-// both secret-free and the better aggregation key.
 func writeInternal(w http.ResponseWriter, r *http.Request, err error) {
 	if httperr.ClientGone(r, err) {
 		w.WriteHeader(httperr.StatusClientClosedRequest)
 		return
 	}
+	logRequestFailure(r, slog.LevelError, err)
+	writeError(w, http.StatusInternalServerError, "internal", err.Error())
+}
+
+// The route pattern is logged rather than r.URL.Path deliberately: some paths
+// carry a scoped token in a segment (see redactLogPath), and the pattern is
+// both secret-free and the better aggregation key.
+func logRequestFailure(r *http.Request, level slog.Level, err error) {
 	attrs := []any{"m", r.Method, "err", err}
 	if rc := chi.RouteContext(r.Context()); rc != nil {
 		attrs = append(attrs, "route", rc.RoutePattern())
 	}
-	slog.Error("request failed", attrs...)
-	writeError(w, http.StatusInternalServerError, "internal", err.Error())
+	slog.Log(r.Context(), level, "request failed", attrs...)
 }
 
 func writeMaybeNotFound(w http.ResponseWriter, err error) bool {

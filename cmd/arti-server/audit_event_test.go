@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,36 @@ import (
 type captureSink struct{ evs []audit.Event }
 
 func (c *captureSink) Write(ev audit.Event) { c.evs = append(c.evs, ev) }
+
+func TestAuditCanceledRequestPreservesOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		outcome string
+	}{
+		{"success", http.StatusOK, "allowed"},
+		{"denial", http.StatusForbidden, "denied"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := &captureSink{}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			h := auditRouter(sink, func(r chi.Router) {
+				r.Get("/api/artifacts/{id}", func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(tc.status)
+					cancel()
+				})
+			})
+			h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/api/artifacts/doc", nil).WithContext(ctx))
+			if len(sink.evs) != 1 {
+				t.Fatalf("events = %d, want 1", len(sink.evs))
+			}
+			if ev := sink.evs[0]; ev.Status != tc.status || ev.Outcome != tc.outcome {
+				t.Errorf("audit status = %d, outcome = %q; want %d, %q", ev.Status, ev.Outcome, tc.status, tc.outcome)
+			}
+		})
+	}
+}
 
 func auditRouter(sink audit.Sink, register func(chi.Router)) http.Handler {
 	r := chi.NewRouter()

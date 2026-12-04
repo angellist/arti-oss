@@ -3,10 +3,10 @@ package blob
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"io"
-	"strings"
 	"testing"
 )
 
@@ -29,15 +29,21 @@ func contractPutGet(t *testing.T, s Store) {
 	ctx := t.Context()
 	key := "ct/putget/" + uniq() + ".txt"
 	body := []byte("hello blob")
-	res, err := s.Put(ctx, key, bytes.NewReader(body), PutOpts{ContentType: "text/plain"})
+	data := bytes.Clone(body)
+	res, err := s.Put(ctx, key, data, PutOpts{ContentType: "text/plain"})
 	if err != nil {
 		t.Fatalf("Put: %v", err)
 	}
+	if !bytes.Equal(data, body) {
+		t.Fatal("Put modified the caller's input")
+	}
+	clear(data) // The store must not keep a reference to the caller's bytes.
 	if res.Size != int64(len(body)) {
 		t.Errorf("size: got %d want %d", res.Size, len(body))
 	}
-	if res.SHA256 == "" {
-		t.Error("SHA256 missing from PutResult")
+	sum := sha256.Sum256(body)
+	if want := hex.EncodeToString(sum[:]); res.SHA256 != want {
+		t.Errorf("Put SHA-256: got %q want %q", res.SHA256, want)
 	}
 
 	rc, info, err := s.Get(ctx, key)
@@ -61,11 +67,11 @@ func contractIdempotent(t *testing.T, s Store) {
 	ctx := t.Context()
 	key := "ct/idem/" + uniq()
 	body := []byte("repeat me")
-	first, err := s.Put(ctx, key, bytes.NewReader(body), PutOpts{})
+	first, err := s.Put(ctx, key, body, PutOpts{})
 	if err != nil {
 		t.Fatalf("Put 1: %v", err)
 	}
-	second, err := s.Put(ctx, key, bytes.NewReader(body), PutOpts{})
+	second, err := s.Put(ctx, key, body, PutOpts{})
 	if err != nil {
 		t.Fatalf("Put 2: %v", err)
 	}
@@ -91,7 +97,7 @@ func contractGetNotFound(t *testing.T, s Store) {
 func contractDelete(t *testing.T, s Store) {
 	ctx := t.Context()
 	key := "ct/delete/" + uniq()
-	if _, err := s.Put(ctx, key, bytes.NewReader([]byte("byebye")), PutOpts{}); err != nil {
+	if _, err := s.Put(ctx, key, []byte("byebye"), PutOpts{}); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
 	if err := s.Delete(ctx, key); err != nil {
@@ -110,7 +116,7 @@ func contractList(t *testing.T, s Store) {
 	prefix := "ct/list/" + uniq() + "/"
 	keys := []string{prefix + "a", prefix + "b", prefix + "c"}
 	for _, k := range keys {
-		if _, err := s.Put(ctx, k, strings.NewReader(k), PutOpts{}); err != nil {
+		if _, err := s.Put(ctx, k, []byte(k), PutOpts{}); err != nil {
 			t.Fatalf("Put %s: %v", k, err)
 		}
 	}
@@ -135,7 +141,7 @@ func contractLargeBlob(t *testing.T, s Store) {
 	if _, err := rand.Read(body); err != nil {
 		t.Fatalf("rand: %v", err)
 	}
-	if _, err := s.Put(ctx, key, bytes.NewReader(body), PutOpts{}); err != nil {
+	if _, err := s.Put(ctx, key, body, PutOpts{}); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
 	rc, info, err := s.Get(ctx, key)
@@ -159,7 +165,7 @@ func contractContentType(t *testing.T, s Store) {
 	ctx := t.Context()
 	key := "ct/ctype/" + uniq()
 	want := "application/json"
-	if _, err := s.Put(ctx, key, strings.NewReader(`{}`), PutOpts{ContentType: want}); err != nil {
+	if _, err := s.Put(ctx, key, []byte(`{}`), PutOpts{ContentType: want}); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
 	info, err := s.Stat(ctx, key)

@@ -68,7 +68,7 @@ export default function SideNavCompact({
           <RailTip>{expiringKey ? "Settings · API key expiring" : "Settings"}</RailTip>
         </Link>
         <span className="my-1.5 h-px w-6 bg-neutral-200" aria-hidden="true" />
-        <NewMenu compact />
+        <NewMenu variant="compact" />
       </nav>
 
       <div className="mt-auto flex w-full justify-center border-t border-neutral-100 py-3">

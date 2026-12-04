@@ -23,6 +23,7 @@ import (
 	"github.com/angellist/arti-oss/internal/audit"
 	"github.com/angellist/arti-oss/internal/auth"
 	"github.com/angellist/arti-oss/internal/comments"
+	"github.com/angellist/arti-oss/internal/pkgzip"
 	"github.com/angellist/arti-oss/internal/rbac"
 	"github.com/angellist/arti-oss/internal/store/pgstore"
 )
@@ -130,10 +131,26 @@ func toolSpecs() []toolSpec {
 	orderDir := func() map[string]any {
 		return map[string]any{"type": "string", "enum": []string{"desc", "asc"}}
 	}
+	// writeOrigin is the in-band form of the X-Arti-Write-Origin header: the
+	// caller's DECLARED provenance for this write. Advertised on the two
+	// tools that mint a version, because an MCP client that cannot set a
+	// header on its transport still has to be able to say which run it is.
+	writeOrigin := func() map[string]any {
+		return map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"description":          "Who/what produced this write: harness (sandbox|claude-code|cursor|cron|…), env (prod|staging|dev), agent, session, turn, run, trigger, client. Unverified and recorded as a claim — it never affects access. Unknown keys are dropped and marked truncated; header keys win.",
+			"properties": map[string]any{
+				"env":     map[string]any{"type": "string", "enum": []string{"prod", "staging", "dev"}},
+				"harness": str(), "agent": str(), "session": str(),
+				"turn": str(), "run": str(), "trigger": str(), "client": str(),
+			},
+		}
+	}
 	return []toolSpec{
 		{
 			Name:        "add_artifact",
-			Description: "Create (or version) an artifact. Default type=TEXT. Pass ensure_new=true with a named_slug to fail (409) if that slug already exists. Pass allowed_access to gate who can read the artifact — array of glob-on-email patterns; '*' (default) allows any authenticated reader, '*@example.com' restricts to that domain, ['alice@x','bob@x'] restricts to specific people. Empty array = creator-only. Access is per-DOCUMENT, not per-version: publishing onto an existing slug with a DIFFERENT allowed_access/allowed_write updates every version of the slug (slug owner or admin only); omitting them inherits the slug's current access unchanged, so routine re-publishing needs no ACL fields at all. Pass allowed_write to split read from write: it's the subset of readers allowed to push new versions / append / edit (unioned into allowed_access automatically). Omit allowed_write = writers are the same as readers (a skill is owner-only instead); empty array = creator-only writes. Pass scopes as an array (e.g. [\"a:bt-auto-route\",\"u:lavina.kalwani\"]); the singular \"scope\" is deprecated. Versioning an existing slug REFUSES (409) to change what the document is — its artifact_type, or the base of its content_type (republishing an HTML doc as text/markdown renders the page as source) — unless you pass allow_type_change=true, so send the slug's current content_type unless you mean to change it. Pass expected_latest_version to make the publish conditional on that still being the latest version (409 if someone published first).",
+			Description: "Create (or version) an artifact. Default type=TEXT. Pass ensure_new=true with a named_slug to fail (409) if that slug already exists. Pass allowed_access to gate who can read the artifact — array of glob-on-email patterns; '*' (default) allows any authenticated reader, '*@example.com' restricts to that domain, ['alice@x','bob@x'] restricts to specific people. Empty array = creator-only. Access is per-DOCUMENT, not per-version: publishing onto an existing slug with a DIFFERENT allowed_access/allowed_write updates every version of the slug (slug owner or admin only); omitting them inherits the slug's current access unchanged, so routine re-publishing needs no ACL fields at all. Pass allowed_write to split read from write: it's the subset of readers allowed to push new versions / append / edit (unioned into allowed_access automatically). Omit allowed_write = writers are the same as readers (a skill is owner-only instead); empty array = creator-only writes. Pass scopes as an array (e.g. [\"a:bt-auto-route\",\"u:lavina.kalwani\"]); the singular \"scope\" is deprecated. Versioning an existing slug REFUSES (409) to change what the document is — its artifact_type, or the base of its content_type (republishing an HTML doc as text/markdown renders the page as source) — unless you pass allow_type_change=true, so send the slug's current content_type unless you mean to change it. Pass expected_latest_version to make the publish conditional on that still being the latest version (409 if someone published first). Pass write_origin to record declared provenance for this write.",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"title", "content_type"},
@@ -154,12 +171,13 @@ func toolSpecs() []toolSpec {
 					"allowed_write":           strArr(),
 					"allow_type_change":       map[string]any{"type": "boolean"},
 					"expected_latest_version": map[string]any{"type": "integer"},
+					"write_origin":            writeOrigin(),
 				},
 			},
 		},
 		{
 			Name:        "append_artifact",
-			Description: "Append text content to an existing slug (pass it as `slug`; `ident` is accepted as an alias) as a new version, atomically (body = prior || separator || content). Auto-creates v1 if the slug doesn't exist (title + content_type required in that path; optional overrides after). Pass idempotency_key (a stable hash of the logical event) to make retries safe — the server caches the response for 24h per (key, creator) and replays it on repeat. Binary content_types are rejected; use add_artifact with artifact_type=ATTACHMENT for those.",
+			Description: "Append text content to an existing slug (pass it as `slug`; `ident` is accepted as an alias) as a new version, atomically (body = prior || separator || content). Auto-creates v1 if the slug doesn't exist (title + content_type required in that path; optional overrides after). Pass idempotency_key (a stable hash of the logical event) to make retries safe — the server caches the response for 24h per (key, creator) and replays it on repeat. Binary content_types are rejected; use add_artifact with artifact_type=ATTACHMENT for those. Pass write_origin to record declared provenance for this write.",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"content"},
@@ -176,6 +194,7 @@ func toolSpecs() []toolSpec {
 					"labels":          strArr(),
 					"allowed_access":  strArr(),
 					"allowed_write":   strArr(),
+					"write_origin":    writeOrigin(),
 				},
 			},
 		},
@@ -293,12 +312,13 @@ func toolSpecs() []toolSpec {
 		},
 		{
 			Name:        "list_artifacts",
-			Description: "List artifacts (filterable). Each result carries size_bytes, so you can gauge document sizes from the listing without a separate fetch. Sort with order_by (created|title|type|slug|version|creator|scope; default created) + order_dir (desc|asc; default desc) — e.g. order_by=created,order_dir=desc for newest-first.",
+			Description: "List artifacts (filterable; access=<email> keeps rows where that email is the creator or is listed literally, case-insensitively, in allowed_access or allowed_write). Each result carries size_bytes, so you can gauge document sizes from the listing without a separate fetch. Sort with order_by (created|title|type|slug|version|creator|scope; default created) + order_dir (desc|asc; default desc) — e.g. order_by=created,order_dir=desc for newest-first. Filter declared write origin with harness / session / agent (glob-aware).",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"type":             str(),
 					"creator":          str(),
+					"access":           str(),
 					"scope":            str(),
 					"labels":           strArr(),
 					"limit":            map[string]any{"type": "integer"},
@@ -306,12 +326,15 @@ func toolSpecs() []toolSpec {
 					"order_by":         orderBy(),
 					"order_dir":        orderDir(),
 					"include_archived": map[string]any{"type": "boolean"},
+					"harness":          str(),
+					"session":          str(),
+					"agent":            str(),
 				},
 			},
 		},
 		{
 			Name:        "search_artifacts",
-			Description: "Substring search over title, description, slug. q is optional when you filter by labels and/or scope (e.g. enumerate a dataset by label). Each result carries size_bytes, so you can gauge document sizes from the results without a separate fetch. Sort with order_by (created|title|type|slug|version|creator|scope; default created) + order_dir (desc|asc; default desc) — e.g. order_by=created,order_dir=desc for the latest matches first. An explicit order_by is always honored (it routes through Postgres rather than relevance ranking).",
+			Description: "Substring search over title, description, slug. q also takes field tokens — `session:<id>`, `harness:sandbox`, `agent:coder` narrow to the declared write origin, alongside `label:`, `creator:`, `scope:`, `type:`, `via:`. q is optional when you filter by labels and/or scope (e.g. enumerate a dataset by label). Each result carries size_bytes, so you can gauge document sizes from the results without a separate fetch. Sort with order_by (created|title|type|slug|version|creator|scope; default created) + order_dir (desc|asc; default desc) — e.g. order_by=created,order_dir=desc for the latest matches first. An explicit order_by is always honored (it routes through Postgres rather than relevance ranking).",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -328,11 +351,15 @@ func toolSpecs() []toolSpec {
 		},
 		{
 			Name:        "list_artifact_versions",
-			Description: "List every non-deleted version of a slug.",
+			Description: "List non-deleted versions of a slug, newest first (default limit 50).",
 			InputSchema: map[string]any{
-				"type":       "object",
-				"required":   []string{"slug"},
-				"properties": map[string]any{"slug": str()},
+				"type":     "object",
+				"required": []string{"slug"},
+				"properties": map[string]any{
+					"slug":           str(),
+					"limit":          map[string]any{"type": "integer", "minimum": 1, "maximum": 500, "default": 50},
+					"before_version": map[string]any{"type": "integer"},
+				},
 			},
 		},
 		{
@@ -713,6 +740,7 @@ func (s *Server) toolList(ctx context.Context, raw json.RawMessage) (any, error)
 	var a struct {
 		Type            *string  `json:"type,omitempty"`
 		Creator         *string  `json:"creator,omitempty"`
+		Access          *string  `json:"access,omitempty"`
 		Scope           *string  `json:"scope,omitempty"`
 		Labels          []string `json:"labels,omitempty"`
 		Limit           int      `json:"limit,omitempty"`
@@ -720,6 +748,9 @@ func (s *Server) toolList(ctx context.Context, raw json.RawMessage) (any, error)
 		OrderBy         string   `json:"order_by,omitempty"`
 		OrderDir        string   `json:"order_dir,omitempty"`
 		IncludeArchived bool     `json:"include_archived,omitempty"`
+		Harness         *string  `json:"harness,omitempty"`
+		Session         *string  `json:"session,omitempty"`
+		Agent           *string  `json:"agent,omitempty"`
 	}
 	if err := json.Unmarshal(raw, &a); err != nil {
 		return nil, err
@@ -730,6 +761,7 @@ func (s *Server) toolList(ctx context.Context, raw json.RawMessage) (any, error)
 	}
 	in := pgstore.ListInput{
 		Creator:         a.Creator,
+		Access:          a.Access,
 		Scope:           a.Scope,
 		Labels:          a.Labels,
 		Limit:           int32(a.Limit),
@@ -739,6 +771,9 @@ func (s *Server) toolList(ctx context.Context, raw json.RawMessage) (any, error)
 		IncludeArchived: a.IncludeArchived,
 		CallerEmail:     caller,
 		CallerGroups:    groups,
+		OriginHarness:   a.Harness,
+		OriginSession:   a.Session,
+		OriginAgent:     a.Agent,
 	}
 	// Resolves pseudo-types (markdown / html / diagram / json / pdf / image) to a
 	// content_type glob, exactly as the web UI does. Assigning a.Type straight to
@@ -797,16 +832,22 @@ func (s *Server) toolSearch(ctx context.Context, raw json.RawMessage) (any, erro
 
 func (s *Server) toolVersions(ctx context.Context, raw json.RawMessage) (any, error) {
 	var a struct {
-		Slug string `json:"slug"`
+		Slug          string `json:"slug"`
+		Limit         *int   `json:"limit"`
+		BeforeVersion *int32 `json:"before_version"`
 	}
 	if err := json.Unmarshal(raw, &a); err != nil {
 		return nil, err
 	}
-	v, err := s.svc.Versions(ctx, a.Slug, auth.EmailFromContext(ctx))
+	limit := 50
+	if a.Limit != nil {
+		limit = *a.Limit
+	}
+	v, err := s.svc.VersionsPage(ctx, a.Slug, auth.EmailFromContext(ctx), limit, a.BeforeVersion)
 	if err != nil {
 		return nil, err
 	}
-	return toolReply(map[string]any{"versions": v}), nil
+	return toolReply(v), nil
 }
 
 func (s *Server) toolArchive(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -877,9 +918,6 @@ func (s *Server) toolListPkg(ctx context.Context, raw json.RawMessage) (any, err
 }
 
 func (s *Server) toolReadPkg(ctx context.Context, raw json.RawMessage) (any, error) {
-	// We use a small shim: fetch zip via Content, then pkgzip.ReadEntry.
-	// To keep this self-contained without a circular import, the work
-	// is done by the artifacts.Service exposes used here.
 	var a struct {
 		Ident    string `json:"ident"`
 		Path     string `json:"path"`
@@ -892,7 +930,7 @@ func (s *Server) toolReadPkg(ctx context.Context, raw json.RawMessage) (any, err
 	// ReadPackageFile decompresses the whole entry, so we have its full size
 	// even when max_bytes returns only a prefix (zip entries can't be range-read
 	// the way a blob can — the win here is keeping the prefix out of context).
-	body, ct, err := s.readPackageEntry(ctx, a.Ident, a.Version, a.Path)
+	body, ct, err := s.svc.ReadPackageFileByIdent(ctx, a.Ident, a.Version, auth.EmailFromContext(ctx), a.Path)
 	if err != nil {
 		return nil, err
 	}
@@ -903,24 +941,6 @@ func (s *Server) toolReadPkg(ctx context.Context, raw json.RawMessage) (any, err
 		truncated = true
 	}
 	return contentReply(body, ct, &total, nil, truncated), nil
-}
-
-func (s *Server) readPackageEntry(ctx context.Context, ident string, ver *int32, path string) ([]byte, string, error) {
-	caller := auth.EmailFromContext(ctx)
-	if id, err := uuid.Parse(ident); err == nil {
-		rc, _, row, err := s.svc.Content(ctx, id, caller)
-		if err != nil {
-			return nil, "", err
-		}
-		_ = rc.Close()
-		return s.svc.ReadPackageFile(ctx, row, path)
-	}
-	rc, _, row, err := s.svc.ContentBySlug(ctx, ident, ver, caller)
-	if err != nil {
-		return nil, "", err
-	}
-	_ = rc.Close()
-	return s.svc.ReadPackageFile(ctx, row, path)
 }
 
 func (s *Server) toolListComments(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -1154,6 +1174,8 @@ func noteToolCall(ctx context.Context, name string, args json.RawMessage, err er
 	outcome := "allowed"
 	switch {
 	case err == nil:
+	case errors.Is(err, pkgzip.ErrEntryNotFound):
+		outcome = "error"
 	case errors.Is(err, pgstore.ErrNotFound) || artifacts.IsForbidden(err):
 		outcome = "denied"
 	default:

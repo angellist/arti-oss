@@ -120,7 +120,7 @@ schemas live in the [MCP tools reference](../reference/mcp-tools.md); the shape:
 | `read_artifact` | Fetch the content (base64 for binary); `max_bytes` peeks a prefix. |
 | `list_artifacts` | List/filter/sort the catalog (type, creator, scope, labels). |
 | `search_artifacts` | Substring search over title, description, slug; `q` is optional when filtering by labels or scope. |
-| `list_artifact_versions` | List every non-deleted version of a slug. |
+| `list_artifact_versions` | List the newest 50 accessible non-deleted versions by default; page with `before_version`. |
 | `archive_artifact` | Soft-delete a version (UUID) or whole slug. |
 | `list_package_files` | List entries inside a PACKAGE. |
 | `read_package_file` | Read one file out of a PACKAGE. |

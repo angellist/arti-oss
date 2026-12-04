@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/angellist/arti-oss/internal/writeorigin"
 )
 
 // HTTPError is returned by the client for non-2xx responses.
@@ -92,6 +94,7 @@ func (c *Client) doJSON(method, path string, body any, into any, gzipBody bool) 
 	if c.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.Token)
 	}
+	setWriteOrigin(req)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 		if contentEncoding != "" {
@@ -187,6 +190,19 @@ func QS(pairs ...any) string {
 
 var errMissing = errors.New("missing identifier")
 
+// setWriteOrigin attaches this process's declared provenance (see origin.go)
+// to a write. Reads are left alone: the server only reads the header on
+// methods that write, and a GET carrying it would just be noise in a log.
+func setWriteOrigin(req *http.Request) {
+	switch req.Method {
+	case http.MethodGet, http.MethodHead:
+		return
+	}
+	if h := originHeaderValue(); h != "" {
+		req.Header.Set(writeorigin.Header, h)
+	}
+}
+
 // DoJSONAllowing is DoJSON except that the listed statuses are not errors:
 // the body is decoded and the status returned. The map put path needs it
 // because 409 carries the incumbent entry, which is the useful half of a
@@ -201,6 +217,7 @@ func (c *Client) DoJSONAllowing(method, path string, body any, into any, allow .
 	if c.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.Token)
 	}
+	setWriteOrigin(req)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

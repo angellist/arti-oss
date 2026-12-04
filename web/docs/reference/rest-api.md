@@ -26,6 +26,12 @@ Base URLs: `https://arti.example.com` (prod) and `http://localhost:8090`
   `arti_upload_…` key (upload-scoped) or an admin-minted `arti_service_…` key (full
   bearer for a service principal). See the [auth architecture](../architecture/auth.md).
 - **Identity.** Authed routes attribute every action to the caller's email.
+- **Write provenance.** Any write may declare what produced it with
+  `X-Arti-Write-Origin: harness=sandbox, agent=coder, session=<id>, turn=7`, or
+  with a `write_origin` object in the body (header keys win). Declared
+  and unverified: recorded and displayed, never used for access, and never a
+  reason to fail a write. See
+  [Write provenance](../architecture/write-provenance.md).
 - **Errors.** Failures return `{ "detail": string, "code": string }` with the matching
   HTTP status (`internal/artifacts/dto.go:287`).
 - **`ArtifactInfo`** is the shared metadata DTO (below). UUID = artifact id; slug =
@@ -57,6 +63,8 @@ includes `APP`).
 | `owner` | string | email — who the DOCUMENT belongs to. Distinct from `creator`, which names whoever pushed THIS version. Single-artifact responses only |
 | `written_via` | string \| null | the credential that MADE the write: `apikey:<id>`, `device:<family>`, `token` (CLI or MCP), `session`, `service`. `null` on documents written before attribution shipped, which means unknown — not "a person in a browser" |
 | `written_via_name` | string \| null | that credential's name at write time (an API key's name); `null` when it has none |
+| `session_url` | string \| omitted | read-only session link derived from configured harness or harness/env template; session is URL-path-escaped; absent without a match |
+| `write_origin` | object \| omitted | what the writer DECLARED produced this version — `harness`, `env`, `agent`, `session`, `turn`, `run`, `trigger`, `client`, with a server-set `truncated`. Unverified, never used for access; omitted means unknown (see [Write provenance](../architecture/write-provenance.md)) |
 | `scopes` | string[] | e.g. `["a:bt-auto-route","u:alice"]` |
 | `labels` | string[] | |
 | `allowed_access` | string[] | glob-on-email patterns; `["*"]` = any authed reader; `[]` = creator-only |
@@ -101,7 +109,7 @@ Registered by `artifacts.Mount` (`internal/artifacts/server.go:1663`).
 | POST | `/api/artifacts/{id}/unarchive` | Restore an archived artifact |
 | GET | `/api/artifacts/by-slug/{slug}` | Metadata by slug (`?version=`) |
 | GET | `/api/artifacts/by-slug/{slug}/raw` | Content by slug (`?version=`) |
-| GET | `/api/artifacts/by-slug/{slug}/versions` | All versions under a slug |
+| GET | `/api/artifacts/by-slug/{slug}/versions` | Accessible non-deleted version metadata, newest first |
 | GET | `/api/artifacts/by-slug/{slug}/files` | PACKAGE manifest by slug (`?version=`) |
 | GET | `/api/artifacts/by-slug/{slug}/files/*` | One file by slug (`?version=`) |
 | POST | `/api/artifacts/by-slug/{slug}/append` | Append text as a new version (atomic) |
@@ -111,6 +119,21 @@ Registered by `artifacts.Mount` (`internal/artifacts/server.go:1663`).
 | GET | `/app/{ident}` · `/app/{ident}/{version}` | Serve an APP artifact full-page |
 | POST | `/app/{ident}/consent` | Record the viewer's consent to run this APP version as them |
 | GET | `/api/me` | Current caller's identity + permissions |
+
+### GET `/api/artifacts/by-slug/{slug}/versions`
+
+Returns `{ "versions": ArtifactInfo[], "next_before_version"?: integer }`.
+Rows contain metadata only and are ordered newest first. Archived versions
+are excluded for every caller; inaccessible versions are excluded before paging.
+
+| Query parameter | Description |
+|---|---|
+| `limit` | Optional integer from 1 to 500; invalid values return 400 |
+| `before_version` | Optional integer; return versions strictly below it |
+
+When more rows remain, pass `next_before_version` back as `before_version`.
+The cursor is omitted at the end of the list. Omitting `limit` preserves the
+full-list behavior; these requests are logged to help callers migrate.
 
 ### POST `/api/artifacts`
 
@@ -252,18 +275,22 @@ List/search query params:
 | `limit` / `offset` | page size (default 50; a value over 500 is clamped to 500) and rows to skip |
 | `type` | an `artifact_type`, or a pseudo-type — `MARKDOWN`, `HTML`, `DIAGRAM`, `JSON`, `PDF`, `IMAGE` — that matches a content-type family |
 | `creator` / `owner` | the version's creator, or the document's owner. Exact match, or a `*` glob |
+| `access` | the email is the creator or a literal entry in `allowed_access` or `allowed_write`. Case-insensitive, no glob |
 | `scope` / `label` | scope; label is repeatable and every label must match. `*` globs allowed |
 | `slug` | one slug — drills in and lists its versions |
 | `via` | the writing credential, glob-aware — e.g. `via=apikey:3f2a…` or `via=apikey:*` |
 | `archived` | `only`, `include`, or unset (hide archived). `include_archived=true` is the older spelling of `include` |
 | `all_versions=true` | every version instead of the latest per slug (the default) |
 | `order_by` / `order_dir` | `created` \| `title` \| `type` \| `slug` \| `version` \| `creator` \| `scope` \| `archived` \| `views`; `asc` \| `desc` |
+| `total` | `skip` returns the page without counting (`total` is `-1` and `has_more` says whether another page exists); `only` returns the count with no rows. Counting scans every matching row, so a client can show a page first and fetch the count after |
 
 Search adds `q`. Bare words are a substring search; `field:value` tokens in `q` act as
-filters — `slug:`, `creator:`, `owner:`, `scope:`, `type:`, `label:`, `content_type:`,
+filters — `slug:`, `creator:`, `owner:`, `access:`, `scope:`, `type:`, `label:`, `content_type:`,
 `via:`, and `bookmarked:me`. `creator`, `scope`, `type`, `label`, and `content_type`
 can be negated with a leading `-`. Both return
-`{ "artifacts": ArtifactInfo[], "total": int }`. Non-admins see only artifacts they can
+`{ "artifacts": ArtifactInfo[], "total": int }`, plus `"has_more": bool` under
+`total=skip`. A search that runs on OpenSearch (free text, no `order_by`) always reports its
+real `total`. Non-admins see only artifacts they can
 read (their email + group memberships); admins with `MANAGE_ARTIFACTS` see all.
 
 `GET /api/artifacts/aggregates` returns the sidebar's top-30 counts of scope types,
@@ -277,6 +304,8 @@ owner), or `creator` (each version's creator). `?sort=count|name`, `?dir=asc|des
 every live version instead of each slug's latest. `owner` and `creator` count every
 artifact whatever the caller can read; the other facets count only what the caller can
 read.
+
+Declared origin filters `harness`, `session`, and `agent` are glob-aware and also accepted as search tokens.
 
 ### PATCH `/api/artifacts/{id}`
 
@@ -606,10 +635,12 @@ a credential authenticates as its owner, so nothing downstream can tell a person
 from an agent holding that person's token. Create keys in Settings → API Keys.
 The route is also IP-rate-limited (`ARTI_API_KEY_RPM`).
 
-Body: `{ name, scopes?, ttl_days? }`. `name` is required. `scopes` defaults to
+Body: `{ name, scopes?, ttl_days?, never_expires? }`. `name` is required. `scopes` defaults to
 `["upload"]` and must be exactly one self-serve scope (only `upload`; `service` keys are
 minted by an admin, below). `ttl_days`
 defaults to 90, clamped to `[1, ARTI_API_KEY_MAX_TTL]` (max default 365 days).
+`never_expires: true` mints a key with `expires_at: null` that stays valid until revoked;
+only a caller with `MANAGE_API_KEYS` may set it (`403` otherwise).
 
 Response `201` — the key view plus the one-time `key`:
 
@@ -636,7 +667,7 @@ the reserved `.invalid` TLD, so no login can be completed as one and no allowlis
 them; their keys pass the API-key rung through the service-principal check instead.
 
 Same browser-session rule as `POST /api/keys`, plus `MANAGE_API_KEYS`. Body:
-`{ owner_email, name, ttl_days? }`. The key carries the `service` scope (a full bearer for
+`{ owner_email, name, ttl_days?, never_expires? }`. The key carries the `service` scope (a full bearer for
 that principal, including `/mcp`), records the minting admin in `minted_by`, and the mint
 notification goes to that admin. `400` when `owner_email` is not an active service
 principal.

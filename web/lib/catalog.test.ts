@@ -1,7 +1,15 @@
 import { describe, it, expect } from "vitest";
-import { catalogQuery, catalogView, rowSetKey, ALL_VERSIONS_KEY, ATTACHMENTS_KEY, SHOW_ARCHIVED_KEY, SEARCH_OPEN_KEY } from "./catalog";
+import { catalogListParams, catalogQuery, catalogView, rowSetKey, ALL_VERSIONS_KEY, ATTACHMENTS_KEY, SHOW_ARCHIVED_KEY, SEARCH_OPEN_KEY } from "./catalog";
 
 const view = (params: Record<string, string>) => catalogView((k) => params[k]);
+
+it("uses identical list parameters for server renders and client bookmark views", () => {
+  const qs = new URLSearchParams("q=bookmarked:me&slug=report&type=TEXT&page=2&order_by=title&order_dir=asc");
+  expect(catalogListParams((k) => qs.get(k))).toEqual({
+    q: "bookmarked:me", slug: "report", type: "TEXT", limit: 50,
+    offset: 50, order_by: "title", order_dir: "asc", all_versions: undefined, include_archived: true,
+  });
+});
 
 describe("catalogView", () => {
   it("defaults: latest-only on, archived off, not drilled in, search closed", () => {

@@ -7,6 +7,7 @@ import (
 
 	sqlc "github.com/angellist/arti-oss/gen/sqlc"
 	"github.com/angellist/arti-oss/internal/store/pgstore"
+	"github.com/angellist/arti-oss/internal/writeorigin"
 )
 
 // ArtifactInfo is the wire shape for a single artifact's metadata.
@@ -37,10 +38,12 @@ type ArtifactInfo struct {
 	WrittenViaName *string `json:"written_via_name"`
 	// AssertedBy is the service principal that wrote this version for Creator;
 	// such a version gives its creator no edit or archive authority.
-	AssertedBy    *string  `json:"asserted_by,omitempty"`
-	Scopes        []string `json:"scopes"`
-	Labels        []string `json:"labels"`
-	AllowedAccess []string `json:"allowed_access"`
+	AssertedBy    *string             `json:"asserted_by,omitempty"`
+	SessionURL    string              `json:"session_url,omitempty"`
+	WriteOrigin   *writeorigin.Origin `json:"write_origin,omitempty"`
+	Scopes        []string            `json:"scopes"`
+	Labels        []string            `json:"labels"`
+	AllowedAccess []string            `json:"allowed_access"`
 	// AllowedWrite is the write-access list. nil → write follows read (the
 	// back-compat default, serialized as JSON null); non-nil (incl. empty) is
 	// authoritative, empty ([]) == creator-only. The nil-vs-empty distinction
@@ -116,7 +119,8 @@ type ArtifactInfo struct {
 
 // ToInfo converts a sqlc.Artifact row to wire shape. baseURL must NOT
 // have a trailing slash.
-func ToInfo(row sqlc.Artifact, baseURL string) ArtifactInfo {
+func ToInfo(row sqlc.Artifact, baseURL string, sessionURLTemplates map[string]string) ArtifactInfo {
+	origin := decodeOrigin(row.WriteOrigin)
 	id := pgstore.UUIDFromPG(row.ArtifactID).String()
 
 	url := baseURL + "/a/" + id
@@ -165,6 +169,8 @@ func ToInfo(row sqlc.Artifact, baseURL string) ArtifactInfo {
 		WrittenVia:      row.WrittenVia,
 		WrittenViaName:  row.WrittenViaName,
 		AssertedBy:      row.AssertedBy,
+		WriteOrigin:     origin,
+		SessionURL:      originSessionURL(origin, sessionURLTemplates),
 		Scopes:          scopes,
 		Labels:          labels,
 		AllowedAccess:   access,
@@ -176,6 +182,25 @@ func ToInfo(row sqlc.Artifact, baseURL string) ArtifactInfo {
 		DeletedAt:       deletedAt,
 		URL:             url,
 	}
+}
+
+// decodeOrigin turns the stored JSONB into the wire shape. A row that
+// declared nothing, and a row whose stored blob is somehow unreadable, both
+// come back nil: provenance is a best-effort annotation, so a bad blob must
+// not break the read path for the document it annotates.
+func decodeOrigin(raw json.RawMessage) *writeorigin.Origin {
+	if len(raw) == 0 {
+		return nil
+	}
+	var o writeorigin.Origin
+	if err := json.Unmarshal(raw, &o); err != nil {
+		return nil
+	}
+	if o.IsZero() {
+		return nil
+	}
+	o = o.Normalize()
+	return &o
 }
 
 // CreateRequest mirrors the POST body. `content` is base64 for binary
@@ -221,6 +246,10 @@ type CreateRequest struct {
 	// in on save). nil (field absent) → write follows read; empty slice →
 	// creator-only writes.
 	AllowedWrite *[]string `json:"allowed_write,omitempty"`
+	// WriteOrigin declares what produced this write — harness / agent /
+	// session / turn. The in-band form of the X-Arti-Write-Origin header;
+	// header keys win, and body keys fill gaps.
+	WriteOrigin *writeorigin.Origin `json:"write_origin,omitempty"`
 
 	// rawContent carries binary bytes from a multipart upload, bypassing the
 	// base64 round-trip. Set only by httpCreate's multipart branch; never
@@ -258,17 +287,24 @@ type AppendRequest struct {
 	// AllowedWrite: nil → inherit prior version's write list; empty slice →
 	// creator-only writes.
 	AllowedWrite *[]string `json:"allowed_write,omitempty"`
+	// WriteOrigin declares what produced this append; see
+	// CreateRequest.WriteOrigin. Stamped on the version this append mints,
+	// not on the slug.
+	WriteOrigin *writeorigin.Origin `json:"write_origin,omitempty"`
 }
 
 // ListResponse is the catalog / search shape.
 type ListResponse struct {
 	Artifacts []ArtifactInfo `json:"artifacts"`
-	Total     int64          `json:"total"`
+	// Total is -1 when the caller asked for total=skip and the count was not run.
+	Total   int64 `json:"total"`
+	HasMore bool  `json:"has_more,omitempty"`
 }
 
 // VersionsResponse mirrors /api/artifacts/by-slug/{slug}/versions.
 type VersionsResponse struct {
-	Versions []ArtifactInfo `json:"versions"`
+	Versions          []ArtifactInfo `json:"versions"`
+	NextBeforeVersion *int32         `json:"next_before_version,omitempty"`
 }
 
 // PackageManifestResponse is the body of /files.

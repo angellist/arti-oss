@@ -3,6 +3,7 @@ package opensearch
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"strings"
@@ -158,26 +159,25 @@ const (
 // clear-then-set implementation aborted outright on that (conflicts defaults
 // to abort), leaving is_latest set on MORE than one version — a stale version
 // could be served as "latest" by LatestPerSlug search until the next write of
-// the slug. Observed in prod ~33×/day, mostly on high-churn slugs racing
-// themselves (mcp-feed-watermark). Now the flags are written in ONE
+// the slug. Now the flags are written in ONE
 // conflict-tolerant update-by-query, retried with backoff while conflicts
-// remain, re-reading the version list from Postgres each attempt so the last
+// remain, re-reading only the latest live ID from Postgres each attempt so the last
 // write always reflects the freshest state.
 func (ix *Indexer) UpdateLatestFlags(ctx context.Context, slug string) {
 	if ix == nil || slug == "" {
 		return
 	}
 	for attempt := 0; ; attempt++ {
-		versions, err := ix.store.Versions(ctx, slug)
-		if err != nil {
-			ix.logger.Warn("opensearch: fetch versions for latest flags", "slug", slug, "err", err)
+		id, err := ix.store.LatestIDBySlug(ctx, slug)
+		if err != nil && !errors.Is(err, pgstore.ErrNotFound) {
+			ix.logger.Warn("opensearch: fetch latest ID for latest flags", "slug", slug, "err", err)
 			return
 		}
 		// No live versions (all archived/deleted) ⇒ latestID "" matches no
 		// doc _id and the script clears is_latest everywhere for the slug.
 		latestID := ""
-		if len(versions) > 0 {
-			latestID = pgstore.UUIDFromPG(versions[0].ArtifactID).String()
+		if err == nil {
+			latestID = id.String()
 		}
 		conflicts, err := ix.client.SetLatestFlag(ctx, slug, latestID)
 		if err != nil {

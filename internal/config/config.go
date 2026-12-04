@@ -22,6 +22,7 @@ import (
 
 // Config is the typed root configuration for arti-server.
 type Config struct {
+	WriteOrigin   WriteOrigin   `yaml:"write_origin"`
 	Server        Server        `yaml:"server"`
 	Database      Database      `yaml:"database"`
 	Storage       Storage       `yaml:"storage"`
@@ -38,6 +39,11 @@ type Config struct {
 	LLM           LLM           `yaml:"llm"`
 	Dictation     Dictation     `yaml:"dictation"`
 	Audit         Audit         `yaml:"audit"`
+}
+
+// WriteOrigin maps harness or harness/env to a session URL template.
+type WriteOrigin struct {
+	SessionURLTemplates map[string]string `yaml:"session_url_templates"`
 }
 
 // Server holds listener addressing and canonical URLs.
@@ -99,6 +105,9 @@ type Auth struct {
 	AllowedEmails  []string `yaml:"allowed_emails"`
 	// AcceptedDomains may request an account at login (AUTH_ACCEPTED_DOMAINS).
 	AcceptedDomains []string `yaml:"accepted_domains"`
+	// ClosedDomains take no new accounts (AUTH_CLOSED_DOMAINS): `domain` or
+	// `domain=replacement`, where replacement is the domain to log in with.
+	ClosedDomains []string `yaml:"closed_domains"`
 	// IdPGroupsMaxAge bounds how stale a login-captured IdP-group snapshot may
 	// be before its `idp:<name>` access grants stop resolving (fail closed).
 	// `idp:` grants therefore require an interactive login at least this often.

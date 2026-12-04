@@ -18,6 +18,8 @@ sql:
         overrides:
           - column: artifacts.metadata
             go_type: "encoding/json.RawMessage"
+          - column: artifacts.write_origin
+            go_type: "encoding/json.RawMessage"
           - column: comment_threads.anchor
             go_type: "encoding/json.RawMessage"
         rename:

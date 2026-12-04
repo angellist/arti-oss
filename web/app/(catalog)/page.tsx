@@ -1,16 +1,14 @@
 import { headers } from "next/headers";
-import CatalogTable from "@/components/CatalogTable";
+import BookmarkCatalog from "@/components/BookmarkCatalog";
 import { SearchRailProvider } from "@/lib/rail-context";
-import { getMe, listArtifacts, type SortField, type SortDir } from "@/lib/arti";
-import { catalogQuery, catalogView } from "@/lib/catalog";
+import { getMe, listArtifacts } from "@/lib/arti";
+import { catalogListParams } from "@/lib/catalog";
 import { columnCookieFrom, parseColumnPrefs } from "@/lib/columns";
 import type { Me } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 
 type SP = Record<string, string | string[] | undefined>;
-
-const PAGE_SIZE = 50;
 
 function pick(sp: SP, k: string): string | undefined {
   const v = sp[k];
@@ -28,51 +26,26 @@ export default async function Home({
   const cookie = h.get("cookie") ?? undefined;
 
   const pageNum = Math.max(1, parseInt(pick(sp, "page") ?? "1", 10) || 1);
-  const offset = (pageNum - 1) * PAGE_SIZE;
-
-  // The catalog view state (shared with CatalogTable via catalogView so the
-  // two can't drift). Drilling into a single slug shows its full version
-  // history; the control-bar toggles apply the same behavior catalog-wide:
-  //   - allVersions  → don't collapse to latest-per-slug
-  //   - showArchived → include archived versions in the candidate set
-  // A slug drill-in likewise pulls in archived versions so they can be seen
-  // (grayed) and unarchived inline.
-  const view = catalogView((k) => pick(sp, k));
-
-  const params = {
-    type: pick(sp, "type"),
-    q: catalogQuery((k) => pick(sp, k)),
-    // The dedicated `slug` param is a deterministic drill-in (see catalogView):
-    // it filters to that slug server-side and, via latestPerSlugFor, shows the
-    // full version history. A `slug:` token typed in `q` is a search instead.
-    slug: pick(sp, "slug"),
-    order_by: pick(sp, "order_by") as SortField | undefined,
-    order_dir: pick(sp, "order_dir") as SortDir | undefined,
-    limit: PAGE_SIZE,
-    offset,
-    all_versions: view.allVersions || undefined,
-    include_archived: view.drilledIntoSlug || view.showArchived || undefined,
-  };
+  const params = catalogListParams((k) => pick(sp, k));
 
   let total = 0;
+  let hasMore = false;
   let rows: Awaited<ReturnType<typeof listArtifacts>>["artifacts"] = [];
   let err = "";
-  try {
-    const data = await listArtifacts(params, cookie);
-    total = data.total;
-    rows = data.artifacts;
-  } catch (e) {
-    err = e instanceof Error ? e.message : String(e);
-  }
-
   // me gates the archive/unarchive controls (creator-or-admin). Null if the
   // identity lookup fails — controls simply won't render.
-  let me: Me | null = null;
-  try {
-    me = await getMe(cookie);
-  } catch {
-    me = null;
+  const [list, meRes] = await Promise.allSettled([
+    listArtifacts({ ...params, total: "skip" }, cookie),
+    getMe(cookie),
+  ]);
+  if (list.status === "fulfilled") {
+    total = list.value.total;
+    hasMore = !!list.value.has_more;
+    rows = list.value.artifacts;
+  } else {
+    err = list.reason instanceof Error ? list.reason.message : String(list.reason);
   }
+  const me: Me | null = meRes.status === "fulfilled" ? meRes.value : null;
 
   return (
     <SearchRailProvider>
@@ -94,9 +67,11 @@ export default async function Home({
             error: {err}
           </div>
         ) : null}
-        <CatalogTable
+        <BookmarkCatalog
           rows={rows}
           total={total}
+          hasMore={hasMore}
+          countParams={params}
           page={pageNum}
           me={me}
           // Column layout is read from the request's own cookie so the server

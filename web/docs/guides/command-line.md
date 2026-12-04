@@ -220,7 +220,7 @@ arti url daily-notes
 # → https://arti.example.com/s/daily-notes/v_2
 ```
 
-`arti search` recognizes the keys `slug:`, `creator:`, `owner:`, `scope:`,
+`arti search` recognizes the keys `slug:`, `creator:`, `owner:`, `access:`, `scope:`,
 `type:`, `content_type:`, `label:` (repeatable), `via:` and `bookmarked:`, mixed
 freely with plain text. A leading `-` excludes a match (`-label:draft`). See
 [Searching the catalog](search.md#structured-filters) for what each key matches.

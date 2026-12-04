@@ -35,6 +35,7 @@ import { createMentionMenu, mentionHTML, MENTION_CSS, type MentionResult } from 
 import { linkify } from "./linkify";
 import { formatElapsed, MAX_SECONDS, spliceAtCaret, WARN_SECONDS, type Dictation, type DictationState } from "./dictation";
 import { caretBox, caretToEnd, mirrorStyle } from "./caretPosition";
+import { commentParam } from "./framePermalink";
 
 // The overlay talks to the server through this small interface so it can be
 // driven by either the cookie-based client (in-app viewer) or a token-based
@@ -78,6 +79,8 @@ export interface OverlayOpts {
   // Absent → no mic. A promise when readiness is only known later (the served
   // page waits on its parent's handshake).
   dictation?: Dictation | Promise<Dictation>;
+  // Replaces the in-page clipboard write, for a frame that cannot write it.
+  copyLink?: (commentId: string) => Promise<void>;
 }
 
 const AV = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c] as string));
@@ -1829,7 +1832,8 @@ export function mountCommentsOverlay(opts: OverlayOpts): () => void {
 
   async function copyPermalink(cid: string, btn: HTMLElement) {
     try {
-      await navigator.clipboard.writeText(permalinkFor(cid));
+      if (opts.copyLink) await opts.copyLink(cid);
+      else await navigator.clipboard.writeText(permalinkFor(cid));
       // Swap the icon's markup, not textContent — the button holds an <svg>.
       const prev = btn.innerHTML;
       btn.innerHTML = icon("ok");
@@ -1866,9 +1870,8 @@ export function mountCommentsOverlay(opts: OverlayOpts): () => void {
   let hashHandled = false;
   function openFromHash() {
     if (hashHandled) return;
-    const m = location.hash.match(/^#comment-(.+)$/);
-    if (!m) return;
-    const cid = m[1];
+    const cid = location.hash.match(/^#comment-(.+)$/)?.[1] ?? commentParam(location.search);
+    if (!cid) return;
     const t = threads.find((th) => th.comments.some((c) => c.id === cid));
     if (!t) {
       hashHandled = true; // comment is gone — don't re-toast on later resyncs

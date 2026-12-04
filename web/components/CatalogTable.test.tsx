@@ -7,7 +7,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import CatalogTable, { headerShadow } from "./CatalogTable";
 import { COLUMN_COOKIE, defaultColumnPrefs, parseColumnPrefs, toggleColumn } from "@/lib/columns";
 import type { ArtifactInfo } from "@/lib/types";
+import type { ListParams } from "@/lib/arti";
 import { RailModeShell } from "@/lib/rail-context";
+import { bookmarkCatalogCache as cache } from "@/lib/catalog-cache";
 
 // Mutable so a test can put the component in a different view (e.g. the
 // single-slug drill-in, which renders an extra `actions` header cell).
@@ -87,9 +89,179 @@ describe("CatalogTable columns", () => {
     render();
     expect(headers()).toContain("title");
     expect(headers()).toContain("scope · labels");
-    expect(headers()).toContain("views");
+    expect(headers()).not.toContain("views");
     expect(headers()).not.toContain("comments");
     expect(headers()).not.toContain("id");
+  });
+
+  it("closes the column menu when its button is pressed again", () => {
+    render();
+    const button = container.querySelector<HTMLButtonElement>('button[aria-label="choose columns"]')!;
+    const press = () =>
+      act(() => {
+        button.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+        button.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+        button.click();
+      });
+    press();
+    expect(menuItems().length).toBeGreaterThan(0);
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+    press();
+    expect(menuItems()).toHaveLength(0);
+    expect(button.getAttribute("aria-expanded")).toBe("false");
+    act(() => {
+      button.click();
+    });
+    act(() => {
+      document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    });
+    expect(menuItems()).toHaveLength(0);
+  });
+
+  it("preserves chosen columns while hiding empty copy during loading", () => {
+    render(defaultColumnPrefs(), []);
+    act(() => container.querySelector("thead")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 40, clientY: 40 })));
+    act(() => menuItems().find((button) => button.title.startsWith("comments on this version"))!.click());
+    expect(headers()).toContain("comments");
+    const table = container.querySelector("table");
+    act(() => root.render(<CatalogTable rows={[]} total={0} page={1} me={null} initialColumns={defaultColumnPrefs()} loading />));
+    expect(container.querySelector("table")).toBe(table);
+    expect(headers()).toContain("comments");
+    expect(container.textContent).not.toContain("no artifacts");
+    act(() => root.render(<CatalogTable rows={[]} total={0} page={1} me={null} initialColumns={defaultColumnPrefs()} />));
+    expect(headers()).toContain("comments");
+    expect(container.textContent).toContain("no artifacts");
+  });
+
+  it.each([{ total: 200, hasMore: false }, { total: -1, hasMore: true }])("hides stale pagination and counts while loading with %j", ({ total, hasMore }) => {
+    nav.search = "page=3";
+    act(() => root.render(<CatalogTable rows={[row()]} total={total} hasMore={hasMore} page={3} me={null} />));
+    const table = container.querySelector("table");
+    expect(container.querySelector("nav")!.textContent).toContain("page 3");
+    expect(container.querySelector("nav a")).not.toBeNull();
+    nav.search = "q=bookmarked%3Ame";
+    act(() => root.render(<CatalogTable rows={[row()]} total={total} hasMore={hasMore} page={3} me={null} loading />));
+    expect(container.querySelector("table")).toBe(table);
+    expect(container.querySelector("tbody")!.textContent).toContain("Weekly report");
+    expect(container.querySelector("nav")!.textContent?.trim()).toBe("");
+    expect(container.querySelector("nav a")).toBeNull();
+    act(() => root.render(<CatalogTable rows={[row()]} total={1} page={1} me={null} />));
+    expect(container.querySelector("table")).toBe(table);
+    expect(container.querySelector("nav")!.textContent?.replace(/\s+/g, " ").trim()).toContain("showing 1–1 of 1");
+    expect(container.querySelector("nav a")).toBeNull();
+  });
+
+  it("shows the page before the total, then fetches the total for the same filters", async () => {
+    let release!: (r: Response) => void;
+    const fetchMock = vi.fn(() => new Promise<Response>((res) => (release = res)));
+    vi.stubGlobal("fetch", fetchMock);
+    const footer = () => container.querySelector("nav")!.textContent!.replace(/\s+/g, " ").trim();
+    act(() => {
+      root.render(
+        <CatalogTable
+          rows={[row()]}
+          total={-1}
+          hasMore
+          countParams={{ q: "label:report", limit: 50 }}
+          page={1}
+          me={null}
+          initialColumns={defaultColumnPrefs()}
+        />,
+      );
+    });
+    expect(footer()).toContain("showing 1–1");
+    expect(footer()).not.toContain(" of ");
+    expect(footer()).toContain("next →");
+    const url = String((fetchMock.mock.calls[0] as unknown[])[0]);
+    expect(url).toContain("total=only");
+    expect(url).toContain("q=label%3Areport");
+    await act(async () => {
+      release(new Response(JSON.stringify({ artifacts: [], total: 7 }), { status: 200 }));
+    });
+    expect(footer()).toContain("showing 1–1 of 7");
+
+    const rerender = (countParams: ListParams, page: number) =>
+      act(() => {
+        root.render(
+          <CatalogTable
+            rows={[row()]}
+            total={-1}
+            hasMore
+            countParams={countParams}
+            page={page}
+            me={null}
+            initialColumns={defaultColumnPrefs()}
+          />,
+        );
+      });
+    rerender({ q: "label:report", limit: 50, offset: 50, order_by: "title", order_dir: "asc" }, 2);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(footer()).toContain("of 7");
+
+    rerender({ q: "label:other", limit: 50 }, 1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(footer()).not.toContain(" of ");
+    vi.unstubAllGlobals();
+  });
+
+  it("aborts superseded counts and the active count on unmount", async () => {
+    const signals: AbortSignal[] = [];
+    vi.stubGlobal("fetch", vi.fn((_url: string, init: RequestInit) => {
+      signals.push(init.signal as AbortSignal);
+      return new Promise(() => {});
+    }));
+    const update = (q: string) => act(() => root.render(
+      <CatalogTable rows={[row()]} total={-1} page={1} countParams={{ q }} />,
+    ));
+    update("bookmarked:me");
+    expect(signals[0].aborted).toBe(false);
+    update("label:report");
+    expect(signals[0].aborted).toBe(true);
+    expect(signals[1].aborted).toBe(false);
+    act(() => root.render(<div />));
+    expect(signals[1].aborted).toBe(true);
+    vi.unstubAllGlobals();
+  });
+
+  it("re-counts the total after archiving a row", async () => {
+    const bookmarked = { q: "bookmarked:me" };
+    cache.seed("a", {}, { artifacts: [row()], total: 1 });
+    cache.seed("a", bookmarked, { artifacts: [row()], total: 1 });
+    cache.setVisible("a", bookmarked);
+    nav.search = "slug=weekly-report";
+    vi.stubGlobal("confirm", () => true);
+    const counts = [3, 2];
+    const fetchMock = vi.fn(async (url: string) =>
+      url.includes("total=only")
+        ? new Response(JSON.stringify({ artifacts: [], total: counts.shift() }), { status: 200 })
+        : new Response(null, { status: 204 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const footer = () => container.querySelector("nav")!.textContent!.replace(/\s+/g, " ").trim();
+    await act(async () => {
+      root.render(
+        <CatalogTable
+          rows={[row()]}
+          total={-1}
+          countParams={{ slug: "weekly-report", limit: 50 }}
+          page={1}
+          me={{ email: "sam@example.com", name: "Sam", is_admin: false, permissions: [] }}
+          initialColumns={defaultColumnPrefs()}
+        />,
+      );
+    });
+    expect(footer()).toContain("of 3");
+    const archive = Array.from(container.querySelectorAll<HTMLButtonElement>("tbody button")).find(
+      (b) => b.title === "archive this version",
+    )!;
+    await act(async () => {
+      archive.click();
+    });
+    expect(fetchMock.mock.calls.filter(([u]) => String(u).includes("total=only"))).toHaveLength(2);
+    expect(footer()).toContain("of 2");
+    expect(cache.read("a", {})).toBeUndefined();
+    expect(cache.read("a", bookmarked)?.artifacts).toEqual([row()]);
+    vi.unstubAllGlobals();
   });
 
   it("distinguishes unavailable view counts from an observed zero", () => {

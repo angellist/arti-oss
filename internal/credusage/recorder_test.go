@@ -121,6 +121,53 @@ func serve(t *testing.T, rec *Recorder, r *http.Request) {
 
 var apiKeyCred = auth.Credential{Kind: auth.CredKindAPIKey, ID: "k1", Label: "ci-upload", Source: auth.CredSourceBearer}
 
+func TestWithFlushInterval(t *testing.T) {
+	rec := New(&fakeStore{}, nil, nil)
+	if rec.flushInterval != FlushInterval {
+		t.Fatalf("default interval = %v, want %v", rec.flushInterval, FlushInterval)
+	}
+	for _, d := range []time.Duration{10 * time.Millisecond, 0, -time.Second} {
+		if got := rec.WithFlushInterval(d); got != rec {
+			t.Fatal("WithFlushInterval did not return the recorder")
+		}
+		if rec.flushInterval != 10*time.Millisecond {
+			t.Fatalf("interval after WithFlushInterval(%v) = %v, want 10ms", d, rec.flushInterval)
+		}
+	}
+}
+
+func TestPeriodicFlushContextShutdownGrace(t *testing.T) {
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	fctx, cancel := periodicFlushContext(ctx, time.Hour, 20*time.Millisecond)
+	defer cancel()
+	stop()
+	if err := fctx.Err(); err != nil {
+		t.Fatalf("flush canceled immediately on stop: %v", err)
+	}
+	select {
+	case <-fctx.Done():
+		if !errors.Is(fctx.Err(), context.Canceled) {
+			t.Fatalf("flush error = %v, want context.Canceled", fctx.Err())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("flush outlived shutdown grace")
+	}
+}
+
+func TestPeriodicFlushContextIntervalDeadline(t *testing.T) {
+	fctx, cancel := periodicFlushContext(context.Background(), 10*time.Millisecond, time.Hour)
+	defer cancel()
+	select {
+	case <-fctx.Done():
+		if !errors.Is(fctx.Err(), context.DeadlineExceeded) {
+			t.Fatalf("flush error = %v, want context.DeadlineExceeded", fctx.Err())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("flush outlived interval")
+	}
+}
+
 // Counting per source is the whole point: one credential used from two places
 // has to produce two rows, or "where is this key used" has no answer.
 func TestFlushSeparatesSourcesAndCountsReadsAndWrites(t *testing.T) {

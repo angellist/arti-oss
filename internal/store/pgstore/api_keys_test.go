@@ -302,3 +302,38 @@ func TestAPIKeyExpiredNotReturned(t *testing.T) {
 		t.Fatalf("GetAPIKeyByHash (expired): expected pgx.ErrNoRows, got %v", err)
 	}
 }
+
+func TestAPIKeyWithNullExpiryNeverExpires(t *testing.T) {
+	ctx := context.Background()
+	st := pgstore.New(newPool(t), blob.NewInMemory(), pgstore.Config{})
+
+	suffix := unique("aknever")
+	token := "arti_upload_" + suffix
+	hash := hashKey(token)
+	ownerEmail := fmt.Sprintf("never-owner-%s@example.com", suffix)
+
+	if _, err := st.InsertAPIKey(ctx, sqlc.InsertAPIKeyParams{
+		KeyHash:    hash,
+		KeyPrefix:  "arti_upload_" + suffix[:5],
+		OwnerEmail: ownerEmail,
+		Name:       "never test " + suffix,
+		Scopes:     []string{"upload"},
+	}); err != nil {
+		t.Fatalf("InsertAPIKey (no expiry): %v", err)
+	}
+	got, err := st.GetAPIKeyByHash(ctx, hash)
+	if err != nil {
+		t.Fatalf("GetAPIKeyByHash (no expiry): %v", err)
+	}
+	if got.ExpiresAt.Valid {
+		t.Fatalf("expires_at = %v, want NULL", got.ExpiresAt.Time)
+	}
+
+	access, err := st.UserAccess(ctx, ownerEmail, 90)
+	if err != nil {
+		t.Fatalf("UserAccess: %v", err)
+	}
+	if len(access.APIKeys) != 1 || access.APIKeys[0].ExpiresAt != nil {
+		t.Fatalf("audit api_keys = %+v, want one key with nil ExpiresAt", access.APIKeys)
+	}
+}

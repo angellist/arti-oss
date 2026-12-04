@@ -229,12 +229,17 @@ as genuinely no comments.
 | `type` | `TEXT`, `PACKAGE`, `APP`, `ATTACHMENT`, `MAP`, or a pseudo-type — `MARKDOWN`, `HTML`, `DIAGRAM`, `JSON`, `PDF`, `IMAGE` — that matches a content-type family. |
 | `creator` | The version's creator email. Exact, or a `*` glob (`alice*`). |
 | `owner` | The document's owner email. Exact, or a `*` glob. |
+| `access` | Rows where this email is the creator or is listed literally in `allowed_access` or `allowed_write`. Case-insensitive, no glob. |
 | `scope` | Exact scope match, or a `*` glob. |
 | `via` | The credential that wrote it, e.g. `apikey:<id>`, or `apikey:*` for any API key. |
 | `slug` | Exact slug (drills into one slug, shows its versions). |
 | `label` | Repeatable; multiple labels are ANDed. |
 | `all_versions=true` | Show every version, not just the latest per slug. |
 | `archived` | `only`, `include`, or unset (hide archived). |
+
+`creator` is per version, so `access` in the default latest-per-slug view misses a
+document where the email created only an older version and is on neither ACL list —
+pair it with `all_versions=true` when you need every version considered.
 
 ```sh
 # every report-labeled markdown doc by one author, newest first, page 1
@@ -243,7 +248,8 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 ```
 
 `search` additionally parses `field:value` tokens in `q` — `slug:`, `creator:`,
-`owner:`, `scope:`, `type:`, `label:`, `content_type:`, `via:`, and `bookmarked:me`.
+`owner:`, `access:`, `scope:`, `type:`, `label:`, `content_type:`, `via:`, and
+`bookmarked:me`.
 `creator:`, `scope:`, `type:`, `label:`, and `content_type:` can be negated with a
 leading `-`. Bare words are title/description substring search:
 

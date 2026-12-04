@@ -27,6 +27,10 @@ type ToolCall struct {
 	Name    string `json:"name"`
 	Ident   string `json:"ident,omitempty"`
 	Outcome string `json:"outcome"`
+	Server  string `json:"server,omitempty"`
+	// A nil duration means the phase did not run; a sub-millisecond phase may be zero.
+	InitializeMS *int64 `json:"initialize_ms,omitempty"`
+	ToolCallMS   *int64 `json:"tool_call_ms,omitempty"`
 }
 
 // Event is the record written to every sink.

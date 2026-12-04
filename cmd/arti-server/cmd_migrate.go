@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log/slog"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/alecthomas/kong"
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -60,6 +62,52 @@ func (c *MigrateCmd) Run(_ *kong.Context) error {
 		return err
 	}
 	defer db.Close()
+	ctx := context.Background()
+	unlock, err := acquireMigrateLock(ctx, db, logger)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	goose.SetBaseFS(os.DirFS("."))
 	return goose.Up(db, c.Dir)
+}
+
+// migrateLockKey is the advisory-lock key that serializes migrators.
+const migrateLockKey int64 = 0x61727469_6d696772 // "artimigr"
+
+var (
+	migrateLockPoll    = 2 * time.Second
+	migrateLockTimeout = 30 * time.Minute
+)
+
+// acquireMigrateLock serializes migrators that start together, one per
+// replica, so they don't race on the same migration. It polls
+// pg_try_advisory_lock rather than blocking in pg_advisory_lock: a blocked
+// waiter holds a snapshot, and CREATE INDEX CONCURRENTLY in the lock holder
+// would wait on it forever.
+func acquireMigrateLock(ctx context.Context, db *sql.DB, logger *slog.Logger) (func(), error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(migrateLockTimeout)
+	for {
+		var ok bool
+		if err := conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock($1)", migrateLockKey).Scan(&ok); err != nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("migrate lock: %w", err)
+		}
+		if ok {
+			return func() {
+				_, _ = conn.ExecContext(context.WithoutCancel(ctx), "SELECT pg_advisory_unlock($1)", migrateLockKey)
+				_ = conn.Close()
+			}, nil
+		}
+		if time.Now().After(deadline) {
+			_ = conn.Close()
+			return nil, fmt.Errorf("migrate lock: still held after %s", migrateLockTimeout)
+		}
+		logger.Info("waiting for another migrator to finish")
+		time.Sleep(migrateLockPoll)
+	}
 }

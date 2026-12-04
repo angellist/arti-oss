@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { getBookmarks, setBookmark, type Bookmarks } from "@/lib/arti";
 
-function BookmarkIcon({ filled }: { filled: boolean }) {
+export function BookmarkIcon({ filled }: { filled: boolean }) {
   return (
     <svg
       width="13"

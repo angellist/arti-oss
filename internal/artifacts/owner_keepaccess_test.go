@@ -49,7 +49,7 @@ func TestTransferOwner_KeepAccessGrantsTheOutgoingOwnerWrite(t *testing.T) {
 		if err != nil {
 			t.Fatalf("seed (keep=%v): %v", keep, err)
 		}
-		if _, err := svc.TransferOwner(ctx, slug, bob, alice, keep); err != nil {
+		if _, err := svc.TransferOwner(ctx, slug, bob, alice, keep, true); err != nil {
 			t.Fatalf("transfer (keep=%v): %v", keep, err)
 		}
 		after, err := svc.Get(ctx, mustUUID(t, v1.ArtifactID), bob)
@@ -104,7 +104,7 @@ func TestTransferOwner_KeepAccessLeavesMirrorModeAlone(t *testing.T) {
 	if v1.AllowedWrite != nil {
 		t.Fatalf("fixture is not mirror mode: %v", v1.AllowedWrite)
 	}
-	if _, err := svc.TransferOwner(ctx, slug, bob, alice, true); err != nil {
+	if _, err := svc.TransferOwner(ctx, slug, bob, alice, true, true); err != nil {
 		t.Fatalf("transfer: %v", err)
 	}
 	after, err := svc.Get(ctx, mustUUID(t, v1.ArtifactID), bob)
@@ -136,7 +136,7 @@ func TestTransferOwner_AddsNoRedundantTokenOnAWorldReadableDocument(t *testing.T
 	if err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	if _, err := svc.TransferOwner(ctx, slug, "bob-world@example.com", "alice-world@example.com", true); err != nil {
+	if _, err := svc.TransferOwner(ctx, slug, "bob-world@example.com", "alice-world@example.com", true, true); err != nil {
 		t.Fatalf("transfer: %v", err)
 	}
 	after, err := svc.Get(ctx, mustUUID(t, v1.ArtifactID), "bob-world@example.com")
@@ -169,7 +169,7 @@ func TestTransferOwner_NewOwnerCanEditMetadata(t *testing.T) {
 		t.Fatalf("seed: %v", err)
 	}
 	id := mustUUID(t, v1.ArtifactID)
-	if _, err := svc.TransferOwner(ctx, slug, bob, alice, true); err != nil {
+	if _, err := svc.TransferOwner(ctx, slug, bob, alice, true, true); err != nil {
 		t.Fatalf("transfer: %v", err)
 	}
 
@@ -226,7 +226,7 @@ func TestTransferOwner_KeepAccessKeepsWriteWithinRead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	if _, err := svc.TransferOwner(ctx, slug, bob, alice, true); err != nil {
+	if _, err := svc.TransferOwner(ctx, slug, bob, alice, true, true); err != nil {
 		t.Fatalf("transfer: %v", err)
 	}
 	after, err := svc.Get(ctx, mustUUID(t, v1.ArtifactID), bob)

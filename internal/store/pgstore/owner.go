@@ -27,6 +27,9 @@ var ErrNoOwner = errors.New("pgstore: slug has no owner")
 // immutable under version churn: pushing a version, archiving v1, or being
 // granted write never moves it. Only TransferSlugOwner does.
 func (s *Store) SlugOwner(ctx context.Context, slug string) (string, error) {
+	if a := s.metadataAuthority(ctx); a != nil && a.slug == slug {
+		return a.owner()
+	}
 	return slugOwner(ctx, s.pool, slug)
 }
 
@@ -82,7 +85,7 @@ func (s *Store) DocOwner(ctx context.Context, row sqlc.Artifact) (string, error)
 		}
 		return row.Creator, nil
 	}
-	owner, err := slugOwner(ctx, s.pool, *row.NamedSlug)
+	owner, err := s.SlugOwner(ctx, *row.NamedSlug)
 	if errors.Is(err, ErrNoOwner) {
 		return row.Creator, nil
 	}

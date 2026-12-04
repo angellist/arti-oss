@@ -26,7 +26,7 @@ export function useExpiringKey(): ExpiringKey | null {
         const now = Date.now();
         const warnMs = EXPIRY_WARN_DAYS * 24 * 60 * 60 * 1000;
         for (const k of keys) {
-          if (k.revoked_at) continue;
+          if (k.revoked_at || k.expires_at === null) continue;
           const exp = new Date(k.expires_at).getTime();
           if (exp > now && exp - now < warnMs) {
             setExpiringKey({ name: k.name, daysLeft: Math.ceil((exp - now) / (24 * 60 * 60 * 1000)) });

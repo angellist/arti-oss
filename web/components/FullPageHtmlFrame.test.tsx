@@ -61,4 +61,32 @@ describe("FullPageHtmlFrame", () => {
     expect(iframe.getAttribute("src")).toBeNull();
     expect(iframe.getAttribute("srcdoc")).toBe("<p>hi</p>");
   });
+
+  const post = (data: unknown) => {
+    const iframe = container.querySelector("iframe")!;
+    act(() => {
+      window.dispatchEvent(new MessageEvent("message", { data, source: iframe.contentWindow }));
+    });
+  };
+  const entries = [
+    { path: "one.html", content_type: "text/html" },
+    { path: "two.html", content_type: "text/html" },
+  ];
+
+  it("mirrors a fragment the document posts after its file-nav report", () => {
+    window.history.replaceState(null, "", "/s/pkg?v=full");
+    act(() => root.render(<FullPageHtmlFrame src={src} title="pkg" entries={entries} initialFile="one.html" />));
+    post({ source: "arti-file-nav", path: "two.html" });
+    post({ source: "arti-hash", hash: "#state=1" });
+    expect(window.location.search + window.location.hash).toBe("?v=full&file=two.html#state=1");
+  });
+
+  it("drops the previous file's fragment on a file change, so it cannot follow the reader onto the next file", () => {
+    window.history.replaceState(null, "", "/s/pkg?v=full#old");
+    act(() => root.render(<FullPageHtmlFrame src={src} title="pkg" entries={entries} initialFile="one.html" />));
+    post({ source: "arti-file-nav", path: "two.html" });
+    expect(window.location.search + window.location.hash).toBe("?v=full&file=two.html");
+    post({ source: "arti-hash", hash: "#state=2" });
+    expect(window.location.hash).toBe("#state=2");
+  });
 });

@@ -12,7 +12,7 @@ type MintedKey struct {
 	Name      string
 	KeyPrefix string
 	Scopes    []string
-	ExpiresAt time.Time
+	ExpiresAt *time.Time // nil: never expires
 }
 
 // NotifyKeyMinted tells an owner that a key now exists under their name. Sent
@@ -23,12 +23,16 @@ func (n *Notifier) NotifyKeyMinted(ctx context.Context, ownerEmail string, k Min
 	if !n.permits(ctx, ownerEmail, CategoryCredentialMint) {
 		return
 	}
+	expiry := "never expires"
+	if k.ExpiresAt != nil {
+		expiry = "expires " + k.ExpiresAt.Format("2006-01-02")
+	}
 	n.dm(ctx, ownerEmail, fmt.Sprintf(
 		":key: *An API key was created under your account*\n"+
-			"`%s` · %s · `%s` · expires %s\n"+
+			"`%s` · %s · `%s` · %s\n"+
 			"If this was not you, revoke it: <%s|Settings → API Keys>",
 		slackEscape(k.Name), slackEscape(strings.Join(k.Scopes, ", ")), slackEscape(k.KeyPrefix),
-		k.ExpiresAt.Format("2006-01-02"), settingsKeysURL))
+		expiry, settingsKeysURL))
 }
 
 // NewCredentialSource is an API key being used from a network it has never been

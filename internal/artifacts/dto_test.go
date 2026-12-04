@@ -25,7 +25,7 @@ func TestToInfo_AllowedWriteAlwaysSerialized(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			row := sqlc.Artifact{Creator: "a@example.com", AllowedAccess: []string{"*"}, AllowedWrite: c.in}
-			b, err := json.Marshal(ToInfo(row, "http://x"))
+			b, err := json.Marshal(ToInfo(row, "http://x", nil))
 			if err != nil {
 				t.Fatal(err)
 			}

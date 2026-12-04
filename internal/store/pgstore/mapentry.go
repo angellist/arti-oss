@@ -163,63 +163,65 @@ func (s *Store) MapList(ctx context.Context, mapID pgtype.UUID, prefix, afterKey
 // reported per entry and does not roll the batch back, because a batch of
 // independent claims is the motivating case. A limit breach or a validation
 // error rolls everything back and writes nothing.
+// The returned stats are the occupancy the limit check measured: taken under
+// the slug lock after this batch, they are exactly what the commit left.
 // The slug is still needed alongside mapID: the advisory lock that serializes
 // this against Put and UpdateAccessBySlug is taken on the name.
-func (s *Store) MapPut(ctx context.Context, slug string, mapID pgtype.UUID, writes []MapEntryWrite, writer string, check MapAccessCheck) ([]MapWriteResult, error) {
+func (s *Store) MapPut(ctx context.Context, slug string, mapID pgtype.UUID, writes []MapEntryWrite, writer string, check MapAccessCheck) ([]MapWriteResult, MapStats, error) {
 	if slug == "" {
-		return nil, fmt.Errorf("%w: map put requires named_slug", ErrInvalidInput)
+		return nil, MapStats{}, fmt.Errorf("%w: map put requires named_slug", ErrInvalidInput)
 	}
 	if !mapID.Valid {
-		return nil, fmt.Errorf("%w: map put requires map_id", ErrInvalidInput)
+		return nil, MapStats{}, fmt.Errorf("%w: map put requires map_id", ErrInvalidInput)
 	}
 	if writer == "" {
-		return nil, fmt.Errorf("%w: map put requires writer", ErrInvalidInput)
+		return nil, MapStats{}, fmt.Errorf("%w: map put requires writer", ErrInvalidInput)
 	}
 	if len(writes) == 0 {
-		return nil, fmt.Errorf("%w: map put requires at least one entry", ErrInvalidInput)
+		return nil, MapStats{}, fmt.Errorf("%w: map put requires at least one entry", ErrInvalidInput)
 	}
 	if len(writes) > MapMaxBatch {
-		return nil, fmt.Errorf("%w: batch of %d entries exceeds the limit of %d entries per batch",
+		return nil, MapStats{}, fmt.Errorf("%w: batch of %d entries exceeds the limit of %d entries per batch",
 			ErrInvalidInput, len(writes), MapMaxBatch)
 	}
 	seen := make(map[string]struct{}, len(writes))
 	for _, w := range writes {
 		if !MapKeyValid(w.Key) {
-			return nil, fmt.Errorf("%w: key %q is not a legal map key: 1-%d chars from [A-Za-z0-9._:~@+-]",
+			return nil, MapStats{}, fmt.Errorf("%w: key %q is not a legal map key: 1-%d chars from [A-Za-z0-9._:~@+-]",
 				ErrInvalidInput, w.Key, MapMaxKeyLen)
 		}
 		if w.IfAbsent && w.IfRev != nil {
-			return nil, fmt.Errorf("%w: key %q sets both if_absent and if_rev; at most one guard per entry",
+			return nil, MapStats{}, fmt.Errorf("%w: key %q sets both if_absent and if_rev; at most one guard per entry",
 				ErrInvalidInput, w.Key)
 		}
 		if len(w.Value) == 0 || !json.Valid(w.Value) {
-			return nil, fmt.Errorf("%w: value for key %q is not valid JSON", ErrInvalidInput, w.Key)
+			return nil, MapStats{}, fmt.Errorf("%w: value for key %q is not valid JSON", ErrInvalidInput, w.Key)
 		}
 		if len(w.Value) > MapMaxValueBytes {
-			return nil, fmt.Errorf("%w: value for key %q is %d bytes, over the limit of %d bytes per value",
+			return nil, MapStats{}, fmt.Errorf("%w: value for key %q is %d bytes, over the limit of %d bytes per value",
 				ErrInvalidInput, w.Key, len(w.Value), MapMaxValueBytes)
 		}
 		if _, dup := seen[w.Key]; dup {
-			return nil, fmt.Errorf("%w: key %q appears twice in one batch", ErrInvalidInput, w.Key)
+			return nil, MapStats{}, fmt.Errorf("%w: key %q appears twice in one batch", ErrInvalidInput, w.Key)
 		}
 		seen[w.Key] = struct{}{}
 	}
 
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("pgstore: begin: %w", err)
+		return nil, MapStats{}, fmt.Errorf("pgstore: begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	// Bound the time this transaction can hold a pooled connection and a row
 	// lock. A queued caller gets an error rather than waiting out chi's
 	// request timeout.
 	if _, err := tx.Exec(ctx, "SET LOCAL lock_timeout = '3s'"); err != nil {
-		return nil, fmt.Errorf("pgstore: set lock_timeout: %w", err)
+		return nil, MapStats{}, fmt.Errorf("pgstore: set lock_timeout: %w", err)
 	}
 	// Per-slug, so the cap check below is sound: under READ COMMITTED a SUM
 	// cannot see a concurrent writer's uncommitted rows.
 	if err := acquireSlugLock(ctx, tx, slug); err != nil {
-		return nil, err
+		return nil, MapStats{}, err
 	}
 	qtx := s.q.WithTx(tx)
 
@@ -231,10 +233,10 @@ func (s *Store) MapPut(ctx context.Context, slug string, mapID pgtype.UUID, writ
 	// blocked slug.
 	blocked, err := blockedSlugTx(ctx, tx, slug)
 	if err != nil {
-		return nil, err
+		return nil, MapStats{}, err
 	}
 	if blocked {
-		return nil, ErrNotFound
+		return nil, MapStats{}, ErrNotFound
 	}
 
 	// Re-check INSIDE the lock, against the fresh row. The caller authorized
@@ -245,12 +247,12 @@ func (s *Store) MapPut(ctx context.Context, slug string, mapID pgtype.UUID, writ
 		fresh, err := qtx.GetLatestArtifactBySlug(ctx, &slug)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
-				return nil, ErrNotFound
+				return nil, MapStats{}, ErrNotFound
 			}
-			return nil, err
+			return nil, MapStats{}, err
 		}
 		if err := check(ctx, fresh); err != nil {
-			return nil, err
+			return nil, MapStats{}, err
 		}
 	}
 
@@ -288,7 +290,7 @@ func (s *Store) MapPut(ctx context.Context, slug string, mapID pgtype.UUID, writ
 				res.Incumbent = &inc
 			}
 		default:
-			return nil, fmt.Errorf("pgstore: map put %q: %w", w.Key, putErr)
+			return nil, MapStats{}, fmt.Errorf("pgstore: map put %q: %w", w.Key, putErr)
 		}
 		results = append(results, res)
 	}
@@ -298,21 +300,21 @@ func (s *Store) MapPut(ctx context.Context, slug string, mapID pgtype.UUID, writ
 	// Checking before would race two concurrent batches past the ceiling.
 	stats, err := qtx.CountMapEntries(ctx, mapID)
 	if err != nil {
-		return nil, fmt.Errorf("pgstore: map stats: %w", err)
+		return nil, MapStats{}, fmt.Errorf("pgstore: map stats: %w", err)
 	}
 	if stats.N > MapMaxKeysPerSlug {
-		return nil, fmt.Errorf("%w: slug %q would hold %d keys, over the limit of %d keys per map",
+		return nil, MapStats{}, fmt.Errorf("%w: slug %q would hold %d keys, over the limit of %d keys per map",
 			ErrInvalidInput, slug, stats.N, MapMaxKeysPerSlug)
 	}
 	if stats.Bytes > MapMaxBytesPerSlug {
-		return nil, fmt.Errorf("%w: slug %q would hold %d value bytes, over the limit of %d bytes per map",
+		return nil, MapStats{}, fmt.Errorf("%w: slug %q would hold %d value bytes, over the limit of %d bytes per map",
 			ErrInvalidInput, slug, stats.Bytes, MapMaxBytesPerSlug)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("pgstore: commit: %w", err)
+		return nil, MapStats{}, fmt.Errorf("pgstore: commit: %w", err)
 	}
-	return results, nil
+	return results, MapStats{Keys: stats.N, Bytes: stats.Bytes}, nil
 }
 
 // MapDelete removes keys. Deleting an absent key is a success with a count of

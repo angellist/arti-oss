@@ -32,6 +32,18 @@ type Manifest struct {
 	EntryPoint string  `json:"entry_point,omitempty"`
 }
 
+// HasEntry reports whether the manifest contains a file resolving path.
+func (m Manifest) HasEntry(path string) bool {
+	for _, candidate := range resolveCandidates(path) {
+		for _, entry := range m.Entries {
+			if entry.Path == candidate && !IsJunk(entry.Path) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // MaxUncompressedBytes caps what a package may expand to. Every entry is
 // inflated into memory on upload, so the declared sizes are checked before
 // the first read.

@@ -108,7 +108,8 @@ type Recorder struct {
 	mu  sync.Mutex
 	buf map[key]*counts
 
-	lastPrune time.Time
+	lastPrune     time.Time
+	flushInterval time.Duration
 }
 
 // New returns a Recorder. alert may be nil, which disables new-source
@@ -117,7 +118,15 @@ func New(s store, alert func(context.Context, NewSource), logger *slog.Logger) *
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Recorder{store: s, alert: alert, logger: logger, buf: map[key]*counts{}}
+	return &Recorder{store: s, alert: alert, logger: logger, buf: map[key]*counts{}, flushInterval: FlushInterval}
+}
+
+// WithFlushInterval sets the flush cadence and periodic flush timeout; nonpositive values keep the current interval.
+func (r *Recorder) WithFlushInterval(d time.Duration) *Recorder {
+	if d > 0 {
+		r.flushInterval = d
+	}
+	return r
 }
 
 // WithAlertGate installs the check for whether alerts are currently deliverable
@@ -196,7 +205,7 @@ func (r *Recorder) sourcesFor(k key) int {
 // Run flushes on a timer until ctx is cancelled, then flushes once more so a
 // clean shutdown does not drop the last interval.
 func (r *Recorder) Run(ctx context.Context) {
-	t := time.NewTicker(FlushInterval)
+	t := time.NewTicker(r.flushInterval)
 	defer t.Stop()
 	for {
 		select {
@@ -207,9 +216,28 @@ func (r *Recorder) Run(ctx context.Context) {
 			cancel()
 			return
 		case <-t.C:
-			r.Flush(ctx)
-			r.pruneDue(ctx)
+			fctx, cancel := periodicFlushContext(ctx, r.flushInterval, 5*time.Second)
+			r.Flush(fctx)
+			r.pruneDue(fctx)
+			cancel()
 		}
+	}
+}
+
+func periodicFlushContext(ctx context.Context, interval, grace time.Duration) (context.Context, context.CancelFunc) {
+	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), interval)
+	stop := context.AfterFunc(ctx, func() {
+		t := time.NewTimer(grace)
+		defer t.Stop()
+		select {
+		case <-t.C:
+			cancel()
+		case <-fctx.Done():
+		}
+	})
+	return fctx, func() {
+		stop()
+		cancel()
 	}
 }
 

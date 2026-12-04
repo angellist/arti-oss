@@ -166,44 +166,6 @@ func (q *Queries) GetThread(ctx context.Context, threadID pgtype.UUID) (CommentT
 	return i, err
 }
 
-const listCommentsByArtifact = `-- name: ListCommentsByArtifact :many
-SELECT c.comment_id, c.thread_id, c.author, c.body, c.created_at, c.edited_at, c.deleted_at, c.author_name, c.author_picture, c.source FROM comments c
-JOIN comment_threads t ON c.thread_id = t.thread_id
-WHERE t.artifact_id = $1 AND c.deleted_at IS NULL
-ORDER BY c.created_at
-`
-
-func (q *Queries) ListCommentsByArtifact(ctx context.Context, artifactID pgtype.UUID) ([]Comment, error) {
-	rows, err := q.db.Query(ctx, listCommentsByArtifact, artifactID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []Comment{}
-	for rows.Next() {
-		var i Comment
-		if err := rows.Scan(
-			&i.CommentID,
-			&i.ThreadID,
-			&i.Author,
-			&i.Body,
-			&i.CreatedAt,
-			&i.EditedAt,
-			&i.DeletedAt,
-			&i.AuthorName,
-			&i.AuthorPicture,
-			&i.Source,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const listCommentsByThread = `-- name: ListCommentsByThread :many
 SELECT comment_id, thread_id, author, body, created_at, edited_at, deleted_at, author_name, author_picture, source FROM comments
 WHERE thread_id = $1 AND deleted_at IS NULL
@@ -241,14 +203,57 @@ func (q *Queries) ListCommentsByThread(ctx context.Context, threadID pgtype.UUID
 	return items, nil
 }
 
+const listCommentsByThreads = `-- name: ListCommentsByThreads :many
+SELECT c.comment_id, c.thread_id, c.author, c.body, c.created_at, c.edited_at, c.deleted_at, c.author_name, c.author_picture, c.source FROM comments c
+WHERE c.thread_id = ANY($1::uuid[]) AND c.deleted_at IS NULL
+ORDER BY c.created_at
+`
+
+func (q *Queries) ListCommentsByThreads(ctx context.Context, threadIds []pgtype.UUID) ([]Comment, error) {
+	rows, err := q.db.Query(ctx, listCommentsByThreads, threadIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Comment{}
+	for rows.Next() {
+		var i Comment
+		if err := rows.Scan(
+			&i.CommentID,
+			&i.ThreadID,
+			&i.Author,
+			&i.Body,
+			&i.CreatedAt,
+			&i.EditedAt,
+			&i.DeletedAt,
+			&i.AuthorName,
+			&i.AuthorPicture,
+			&i.Source,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listThreadsByArtifact = `-- name: ListThreadsByArtifact :many
 SELECT thread_id, artifact_id, anchor, status, created_by, created_at, resolved_by, resolved_at FROM comment_threads
 WHERE artifact_id = $1
+AND ($2::boolean OR status <> 'resolved')
 ORDER BY created_at
 `
 
-func (q *Queries) ListThreadsByArtifact(ctx context.Context, artifactID pgtype.UUID) ([]CommentThread, error) {
-	rows, err := q.db.Query(ctx, listThreadsByArtifact, artifactID)
+type ListThreadsByArtifactParams struct {
+	ArtifactID      pgtype.UUID
+	IncludeResolved bool
+}
+
+func (q *Queries) ListThreadsByArtifact(ctx context.Context, arg ListThreadsByArtifactParams) ([]CommentThread, error) {
+	rows, err := q.db.Query(ctx, listThreadsByArtifact, arg.ArtifactID, arg.IncludeResolved)
 	if err != nil {
 		return nil, err
 	}

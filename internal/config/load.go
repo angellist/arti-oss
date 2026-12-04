@@ -261,6 +261,7 @@ func bindings(c *Config) []binding {
 		csv("AUTH_REQUIRED_GROUPS", &c.Auth.RequiredGroups),
 		csv("AUTH_ALLOWED_EMAILS", &c.Auth.AllowedEmails),
 		csv("AUTH_ACCEPTED_DOMAINS", &c.Auth.AcceptedDomains),
+		csv("AUTH_CLOSED_DOMAINS", &c.Auth.ClosedDomains),
 		str("ARTI_SERVICE_SECRET", &c.Auth.ServiceSecret),
 		str("ARTI_SERVICE_EMAIL", &c.Auth.ServiceEmail),
 		str("ARTI_LOGOUT_URL", &c.Auth.LogoutURL),

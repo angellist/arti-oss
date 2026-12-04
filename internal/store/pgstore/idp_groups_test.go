@@ -51,3 +51,23 @@ func TestIdPGroups_UpsertResolveAndFreshness(t *testing.T) {
 		t.Fatalf("stale snapshot must yield no idp tokens, got %v", stale)
 	}
 }
+
+func TestMetadataAuthorityGroupLookupsReturnIndependentSlices(t *testing.T) {
+	ctx := context.Background()
+	st := pgstore.New(newPool(t), blob.NewInMemory(), pgstore.Config{IdPGroupsMaxAge: time.Hour})
+	email := unique("idp-user") + "@example.com"
+	if err := st.UpsertIdPGroups(ctx, email, []string{"engineering"}); err != nil {
+		t.Fatal(err)
+	}
+	ctx = st.WithMetadataAuthority(ctx, email, "test-slug")
+	groups, err := st.CallerGroups(ctx, email)
+	if err != nil || !contains(groups, "idp:engineering") {
+		t.Fatalf("caller groups = %v, %v", groups, err)
+	}
+	for i := range groups {
+		groups[i] = "idp:other"
+	}
+	if got, err := st.CallerGroups(ctx, email); err != nil || !contains(got, "idp:engineering") {
+		t.Fatalf("second lookup = %v, %v; want idp:engineering", got, err)
+	}
+}

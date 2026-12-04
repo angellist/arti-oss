@@ -3,9 +3,10 @@ import { notFound, redirect } from "next/navigation";
 import AccessDenied from "@/components/AccessDenied";
 import ArtifactViewer from "@/components/ArtifactViewer";
 import FullPageView from "@/components/FullPageView";
-import { ArtiError, fetchContent, fetchPackageFile, getDenialByID, getMe, getMeta, listPackageFiles } from "@/lib/arti";
+import { ArtiError, fetchContent, fetchPackageFile, getDenialByID, getMe, listPackageFiles } from "@/lib/arti";
 import { fullPageKind, isFullPageView, isTextualContentType, resolvePackageEntry, textScaleFromParam } from "@/lib/viewer";
 import { PackageRailProvider, SearchRailProvider } from "@/lib/rail-context";
+import { getMetaOnce } from "@/lib/arti-server";
 
 export const dynamic = "force-dynamic";
 
@@ -38,7 +39,7 @@ export async function generateMetadata({
   try {
     const { uuid } = await params;
     const cookie = (await headers()).get("cookie") ?? undefined;
-    const info = await getMeta(uuid, cookie);
+    const info = await getMetaOnce(uuid, cookie);
     return { title: info.title };
   } catch {
     return {};
@@ -62,7 +63,7 @@ export default async function ByID({
   let me;
   try {
     [info, me] = await Promise.all([
-      getMeta(uuid, cookie),
+      getMetaOnce(uuid, cookie),
       getMe(cookie).catch(() => ({ email: "", name: "", is_admin: false })),
     ]);
   } catch (e) {
@@ -118,7 +119,7 @@ export default async function ByID({
     return (
       <PackageRailProvider manifest={m} initialSelected={initialSelected}>
         <main className="min-h-screen bg-white pb-12">
-          <ArtifactViewer info={info} manifest={m} me={me} />
+          <ArtifactViewer info={info} manifest={m} me={me} openAccess={[sp.access].flat().includes("1")} />
         </main>
       </PackageRailProvider>
     );
@@ -132,7 +133,7 @@ export default async function ByID({
   return (
     <SearchRailProvider>
       <main className="min-h-screen bg-white pb-12">
-        <ArtifactViewer info={info} body={body} fullHref={`?v=full`} me={me} />
+        <ArtifactViewer info={info} body={body} fullHref={`?v=full`} me={me} openAccess={[sp.access].flat().includes("1")} />
       </main>
     </SearchRailProvider>
   );

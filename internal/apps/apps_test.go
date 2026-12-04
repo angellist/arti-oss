@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/angellist/arti-oss/internal/apps"
 	"github.com/angellist/arti-oss/internal/artifacts"
+	"github.com/angellist/arti-oss/internal/audit"
 	"github.com/angellist/arti-oss/internal/auth"
 	"github.com/angellist/arti-oss/internal/mcp"
 	"github.com/angellist/arti-oss/internal/store/blob"
@@ -50,14 +52,15 @@ func uniqueSlug(prefix string) string {
 	return prefix + "-" + hex.EncodeToString(b[:])
 }
 
-// recordingProvider is a TokenProvider that records every OBO touch and never
-// returns a bearer — so a call that reaches it produces a 401 authorize flow.
-// The point of recording is to PROVE that arti read tools never reach OBO.
-type recordingProvider struct{ calls int }
+// recordingProvider counts OBO requests and returns a configurable bearer.
+type recordingProvider struct {
+	calls  int
+	bearer string
+}
 
 func (p *recordingProvider) BearerFor(ctx context.Context, email string, sc apps.ServerConfig) (string, error) {
 	p.calls++
-	return "", nil
+	return p.bearer, nil
 }
 func (p *recordingProvider) AuthorizeURL(ctx context.Context, email string, sc apps.ServerConfig) (string, error) {
 	return "https://consent.example/authorize", nil
@@ -478,6 +481,123 @@ func proxyPostTimeout(t *testing.T, h http.Handler, token, appID string, timeout
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 	return rr
+}
+
+func TestProxyAuditsForwardedTool(t *testing.T) {
+	const result = `{"content":[{"type":"text","text":"done"}]}`
+	const delay = 15 * time.Millisecond
+	st, appsSvc, r := newStubUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(delay)
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":` + result + `}`))
+	})
+	appID := newAppArtifact(t, st, []map[string]string{{"server": "stub", "tool": "slow"}})
+	var buf bytes.Buffer
+	h := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		ctx, entry := audit.WithEntry(req.Context())
+		r.ServeHTTP(w, req.WithContext(ctx))
+		ev := audit.Event{Route: apps.ProxyPath}
+		entry.Fill(&ev)
+		audit.LogSink{L: slog.New(slog.NewJSONHandler(&buf, nil))}.Write(ev)
+	})
+	rr := proxyPost(t, h, mustToken(t, appsSvc, "alice@example.com", appID), appID, "stub", "slow",
+		map[string]any{"query": "not-for-audit"})
+	if rr.Code != http.StatusOK || rr.Body.String() != result {
+		t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
+	}
+	if bytes.Contains(buf.Bytes(), []byte("not-for-audit")) {
+		t.Fatal("argument leaked into audit log")
+	}
+	var line struct {
+		Tools []audit.ToolCall `json:"tools"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &line); err != nil {
+		t.Fatal(err)
+	}
+	if len(line.Tools) != 1 {
+		t.Fatalf("want one audited tool: %s", buf.String())
+	}
+	tool := line.Tools[0]
+	if tool.Server != "stub" || tool.Name != "slow" || tool.Outcome != "allowed" ||
+		tool.InitializeMS == nil || tool.ToolCallMS == nil || *tool.ToolCallMS < delay.Milliseconds() {
+		t.Fatalf("wrong audited tool: %s", buf.String())
+	}
+}
+
+func TestProxyAuditsUpstreamUnauthorizedByResponseStatus(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer up.Close()
+
+	st := pgstore.New(newPool(t), blob.NewInMemory(), pgstore.Config{})
+	signer := auth.NewJWTSigner([]byte("test-signing-key-at-least-32-bytes!"))
+	for _, tc := range []struct {
+		auth    string
+		status  int
+		code    string
+		outcome string
+	}{
+		{"oauth", http.StatusUnauthorized, "authorization_required", "denied"},
+		{"none", http.StatusServiceUnavailable, "upstream_error", "error"},
+	} {
+		t.Run(tc.auth, func(t *testing.T) {
+			servers := map[string]apps.ServerConfig{"stub": {Name: "stub", Auth: tc.auth, ResourceURL: up.URL}}
+			svc := apps.New(st, signer, servers, &recordingProvider{bearer: "fixture"}, nil, nil)
+			r := chi.NewRouter()
+			svc.MountProxy(r)
+			appID := newAppArtifact(t, st, []map[string]string{{"server": "stub", "tool": "query"}})
+			var ev audit.Event
+			h := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				ctx, entry := audit.WithEntry(req.Context())
+				r.ServeHTTP(w, req.WithContext(ctx))
+				entry.Fill(&ev)
+			})
+			rr := proxyPost(t, h, mustToken(t, svc, "alice@example.com", appID), appID, "stub", "query", nil)
+			var body struct {
+				Error string `json:"error"`
+			}
+			if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil || rr.Code != tc.status || body.Error != tc.code {
+				t.Fatalf("status = %d, body = %s; want %d with error %q", rr.Code, rr.Body.String(), tc.status, tc.code)
+			}
+			if len(ev.Tools) != 1 || ev.Tools[0].Outcome != tc.outcome {
+				t.Fatalf("audit tools = %+v, want one with outcome %q", ev.Tools, tc.outcome)
+			}
+		})
+	}
+}
+
+type stubCompleter struct{}
+
+func (stubCompleter) RunCompletion(context.Context, string, string, map[string]any) (json.RawMessage, int, json.RawMessage) {
+	return json.RawMessage(`{"content":[{"type":"text","text":"completed"}]}`), 0, nil
+}
+
+func TestProxyAuditsCompletionWithoutInitialize(t *testing.T) {
+	st := pgstore.New(newPool(t), blob.NewInMemory(), pgstore.Config{})
+	signer := auth.NewJWTSigner([]byte("test-signing-key-at-least-32-bytes!"))
+	servers := map[string]apps.ServerConfig{"llm": {Name: "llm", Auth: "service"}}
+	svc := apps.New(st, signer, servers, nil, stubCompleter{}, nil)
+	r := chi.NewRouter()
+	svc.MountProxy(r)
+	appID := newAppArtifact(t, st, []map[string]string{{"server": "llm", "tool": "complete"}})
+	var ev audit.Event
+	h := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		ctx, entry := audit.WithEntry(req.Context())
+		r.ServeHTTP(w, req.WithContext(ctx))
+		entry.Fill(&ev)
+	})
+	rr := proxyPost(t, h, mustToken(t, svc, "alice@example.com", appID), appID, "llm", "complete", nil)
+	if rr.Code != http.StatusOK || rr.Body.String() != `{"content":[{"type":"text","text":"completed"}]}` {
+		t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
+	}
+	if len(ev.Tools) != 1 {
+		t.Fatalf("want one audited tool: %+v", ev.Tools)
+	}
+	tool := ev.Tools[0]
+	if tool.Server != "llm" || tool.Name != "complete" || tool.Outcome != "allowed" ||
+		tool.InitializeMS != nil || tool.ToolCallMS == nil {
+		t.Fatalf("wrong audited tool: %+v", tool)
+	}
 }
 
 // The app's timeout_ms is the deadline the proxy holds the upstream to: a call

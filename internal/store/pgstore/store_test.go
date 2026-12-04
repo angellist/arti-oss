@@ -5,9 +5,11 @@ package pgstore_test
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"io"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -20,7 +22,7 @@ import (
 	"github.com/angellist/arti-oss/internal/store/pgstore"
 )
 
-func mustEnv(t *testing.T, k, def string) string {
+func mustEnv(t testing.TB, k, def string) string {
 	v := os.Getenv(k)
 	if v == "" {
 		v = def
@@ -69,11 +71,13 @@ func TestPut_InlineText(t *testing.T) {
 	if row.BlobRef != nil {
 		t.Fatalf("blob_ref should be nil for inline; got %s", *row.BlobRef)
 	}
+	assertStoredHash(t, row.SHA256, []byte("hello"))
 }
 
 func TestPut_LargeText_GoesToBlob(t *testing.T) {
 	ctx := context.Background()
-	st := pgstore.New(newPool(t), blob.NewInMemory(), pgstore.Config{})
+	objects := blob.NewInMemory()
+	st := pgstore.New(newPool(t), objects, pgstore.Config{})
 
 	big := []byte(strings.Repeat("x", 65*1024)) // 65 KiB > 64 KiB
 	row, err := st.Put(ctx, pgstore.PutInput{
@@ -91,6 +95,26 @@ func TestPut_LargeText_GoesToBlob(t *testing.T) {
 	}
 	if row.BlobRef == nil {
 		t.Fatalf("blob_ref nil")
+	}
+	assertStoredHash(t, row.SHA256, big)
+	info, err := objects.Stat(ctx, *row.BlobRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.SHA256 != *row.SHA256 {
+		t.Fatalf("blob SHA-256 = %q, want %q", info.SHA256, *row.SHA256)
+	}
+}
+
+func assertStoredHash(t *testing.T, got *string, content []byte) {
+	t.Helper()
+	sum := sha256.Sum256(content)
+	want := hex.EncodeToString(sum[:])
+	if got == nil {
+		t.Fatal("missing SHA-256")
+	}
+	if *got != want {
+		t.Fatalf("SHA-256 = %q, want %q", *got, want)
 	}
 }
 
@@ -877,5 +901,126 @@ func TestCreatorLabels(t *testing.T) {
 	}
 	if len(got) != 1 || got[0].Label != mine || got[0].Count != 2 {
 		t.Fatalf("CreatorLabels = %+v, want [{%s 2}]", got, mine)
+	}
+}
+
+func TestList_AccessListed(t *testing.T) {
+	ctx := context.Background()
+	pool := newPool(t)
+	st := pgstore.New(pool, blob.NewInMemory(), pgstore.Config{})
+	email := unique("jenna") + "@example.com"
+	label := unique("accessdoc")
+
+	put := func(creator string, access, write []string) pgtype.UUID {
+		t.Helper()
+		row, err := st.Put(ctx, pgstore.PutInput{
+			ArtifactType:  pgstore.TypeText,
+			Title:         "doc",
+			ContentType:   "text/plain",
+			Content:       []byte("x"),
+			Creator:       creator,
+			Labels:        []string{label},
+			AllowedAccess: access,
+			AllowedWrite:  write,
+		})
+		if err != nil {
+			t.Fatalf("put: %v", err)
+		}
+		return row.ArtifactID
+	}
+	a := put(email, []string{}, nil)
+	b := put("owner@example.com", []string{strings.ToUpper(email)}, nil)
+	c := put("owner@example.com", []string{}, []string{email})
+	// Put folds the write list into the read list, so clear the read list to
+	// leave the email in allowed_write only.
+	if _, err := pool.Exec(ctx, `UPDATE artifacts SET allowed_access = '{}' WHERE artifact_id = $1`, c); err != nil {
+		t.Fatal(err)
+	}
+	d := put("owner@example.com", []string{"*", "other@example.com"}, nil)
+
+	ids := func(in pgstore.ListInput) map[pgtype.UUID]bool {
+		t.Helper()
+		in.Limit, in.Labels = 10, []string{label}
+		res, err := st.List(ctx, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[pgtype.UUID]bool{}
+		for _, r := range res.Rows {
+			got[r.ArtifactID] = true
+		}
+		return got
+	}
+
+	for _, q := range []string{email, strings.ToUpper(email[:1]) + email[1:], strings.ToUpper(email)} {
+		got := ids(pgstore.ListInput{Access: &q})
+		if len(got) != 3 || !got[a] || !got[b] || !got[c] || got[d] {
+			t.Fatalf("access=%q: got %v, want a=%v b=%v c=%v and not d=%v", q, got, a, b, c, d)
+		}
+	}
+
+	// A stranger can read d (`*`) but d does not list the email, and a–c are
+	// not readable by the stranger: the two clauses AND to nothing.
+	if got := ids(pgstore.ListInput{Access: &email, CallerEmail: "stranger@example.com"}); len(got) != 0 {
+		t.Fatalf("stranger with access filter: got %v, want none", got)
+	}
+	// The email itself reads a (creator) and b (listed), not c (write list only).
+	if got := ids(pgstore.ListInput{Access: &email, CallerEmail: email}); len(got) != 2 || !got[a] || !got[b] {
+		t.Fatalf("caller=%s: got %v, want a and b", email, got)
+	}
+}
+
+// Catalog and search pages read rows without their inline body; everything
+// else must match the full row, and WithContent must still carry the body.
+func TestListAndGetByIDs_OmitInlineBody(t *testing.T) {
+	ctx := context.Background()
+	st := pgstore.New(newPool(t), blob.NewInMemory(), pgstore.Config{})
+	creator := unique("summary") + "@example.com"
+	slug := unique("summary-slug")
+	desc := "d"
+	put, err := st.Put(ctx, pgstore.PutInput{
+		ArtifactType: pgstore.TypeText,
+		NamedSlug:    &slug,
+		Title:        "summary row",
+		Description:  &desc,
+		ContentType:  "text/markdown",
+		Content:      []byte("# body"),
+		Creator:      creator,
+		Labels:       []string{"l1"},
+		Scopes:       []string{"s1"},
+		Metadata:     []byte(`{"k":"v"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	full, err := st.GetByID(ctx, pgstore.UUIDFromPG(put.ArtifactID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := full
+	want.InlineContent = nil
+
+	list, err := st.List(ctx, pgstore.ListInput{Creator: &creator})
+	if err != nil || len(list.Rows) != 1 {
+		t.Fatalf("list: %d rows, err=%v", len(list.Rows), err)
+	}
+	if !reflect.DeepEqual(list.Rows[0], want) {
+		t.Errorf("List row = %+v\nwant %+v", list.Rows[0], want)
+	}
+
+	byIDs, err := st.GetByIDs(ctx, []uuid.UUID{pgstore.UUIDFromPG(put.ArtifactID)})
+	if err != nil || len(byIDs) != 1 {
+		t.Fatalf("get by ids: %d rows, err=%v", len(byIDs), err)
+	}
+	if !reflect.DeepEqual(byIDs[0], want) {
+		t.Errorf("GetByIDs row = %+v\nwant %+v", byIDs[0], want)
+	}
+
+	withBody, err := st.List(ctx, pgstore.ListInput{Creator: &creator, WithContent: true})
+	if err != nil || len(withBody.Rows) != 1 {
+		t.Fatalf("list with content: %d rows, err=%v", len(withBody.Rows), err)
+	}
+	if !reflect.DeepEqual(withBody.Rows[0], full) {
+		t.Errorf("List WithContent row = %+v\nwant %+v", withBody.Rows[0], full)
 	}
 }

@@ -32,6 +32,9 @@ type OwnerRequest struct {
 	// has no creator fallback. It only ever ADDS — unticking it withdraws
 	// nothing, and read on versions they created is theirs either way.
 	KeepAccess *bool `json:"keep_access"`
+	// Notify DMs the new owner. Absent means true. Only an admin may send
+	// false, for batch moves where the recipient is told once by other means.
+	Notify *bool `json:"notify"`
 }
 
 // OwnerResponse reports the outcome of a transfer, naming both ends so the
@@ -57,8 +60,9 @@ var emailish = regexp.MustCompile(`^[^@\s*?]+@[^@\s*?]+\.[^@\s*?]+$`)
 // isDocOwner so no surface can offer a transfer the store would refuse.
 //
 // keepAccess grants the outgoing owner read and write inside the same
-// transaction as the move.
-func (s *Service) TransferOwner(ctx context.Context, slug, newOwner, caller string, keepAccess bool) (OwnerResponse, error) {
+// transaction as the move. notify=false skips the new owner's DM and is
+// admin-only.
+func (s *Service) TransferOwner(ctx context.Context, slug, newOwner, caller string, keepAccess, notify bool) (OwnerResponse, error) {
 	newOwner = strings.ToLower(strings.TrimSpace(newOwner))
 	if !emailish.MatchString(newOwner) {
 		return OwnerResponse{}, badRequest{msg: "owner must be an email address"}
@@ -82,6 +86,9 @@ func (s *Service) TransferOwner(ctx context.Context, slug, newOwner, caller stri
 	if err != nil {
 		return OwnerResponse{}, err
 	}
+	if !notify && !admin {
+		return OwnerResponse{}, errForbidden("only an admin may transfer without notifying the new owner")
+	}
 	prev, err := s.store.TransferSlugOwner(ctx, slug, newOwner, caller, keepAccess, func(prev string) error {
 		if admin || strings.EqualFold(prev, caller) {
 			return nil
@@ -99,7 +106,9 @@ func (s *Service) TransferOwner(ctx context.Context, slug, newOwner, caller stri
 	if s.osIndexer.Enabled() {
 		go s.reindexSlugSiblings(context.Background(), slug, pgtype.UUID{})
 	}
-	s.notifyOwnerTransfer(ctx, row, newOwner, prev, caller)
+	if notify {
+		s.notifyOwnerTransfer(ctx, row, newOwner, prev, caller)
+	}
 	return OwnerResponse{Slug: slug, Owner: newOwner, PreviousOwner: prev}, nil
 }
 
@@ -121,7 +130,7 @@ func (s *Service) notifyOwnerTransfer(ctx context.Context, row sqlc.Artifact, re
 		PreviousOwner: prev,
 		ActorName:     actor,
 		Title:         row.Title,
-		ArtifactURL:   ToInfo(row, s.baseURL).URL,
+		ArtifactURL:   ToInfo(row, s.baseURL, nil).URL,
 	})
 }
 
@@ -138,7 +147,8 @@ func (s *Service) httpTransferOwner(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	keepAccess := body.KeepAccess == nil || *body.KeepAccess
-	resp, err := s.TransferOwner(r.Context(), slug, body.Owner, auth.EmailFromContext(r.Context()), keepAccess)
+	notify := body.Notify == nil || *body.Notify
+	resp, err := s.TransferOwner(r.Context(), slug, body.Owner, auth.EmailFromContext(r.Context()), keepAccess, notify)
 	if err != nil {
 		var br badRequest
 		if errors.As(err, &br) {
